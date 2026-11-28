@@ -582,6 +582,7 @@ button { color: inherit; }
   .layout { padding: 27px 16px 60px; }
   .left-nav { display: flex; position: static; flex-direction: row; gap: 5px; margin: 0 0 26px; overflow-x: auto; }
   .left-nav .nav-item { flex: 0 0 auto; justify-content: center; gap: 7px; min-height: 35px; border: 1px solid #3d362b; border-radius: 999px; padding: 0 12px; color: #a99e8c; background: #191713; font-size: .68rem; }
+  .left-nav .nav-item span { display: inline; }
   .left-nav .nav-item.active { border-color: #8e6f3b; box-shadow: none; color: #ffe3a0; background: #2a2115; }
   .left-nav .nav-symbol { font-size: .9rem; }
   .nav-note { display: none; }
