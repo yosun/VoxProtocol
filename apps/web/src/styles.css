@@ -781,3 +781,7 @@ button { color: inherit; }
   .dm-page-header { align-items: end; }
   .dm-new-chat-button { padding: 8px 9px; font-size: .63rem; }
 }
+
+.customer-info-links { display:flex; justify-content:center; flex-wrap:wrap; gap:8px 24px; padding:9px 16px; border-bottom:1px solid #252b37; color:#c5ccda; font-size:.75rem; }
+.customer-info-links a { color:inherit; text-decoration:underline; text-underline-offset:3px; }
+.customer-info-links a:focus-visible { outline:2px solid #ffe08a; outline-offset:3px; }

@@ -109,6 +109,19 @@ describe("public HTTP pages", () => {
     expect((JSON.parse(raw.text) as {intent: {content: {text: string}}}).intent.content.text).toBe(sourceText);
   });
 
+  it("links to customer information on server-rendered pages without claiming a complete policy", async () => {
+    const home = await get("/");
+    for (const route of ["/docs/privacy", "/docs/using-vox", "/docs/support"]) {
+      expect(home.text).toContain(`href="${route}"`);
+      const page = await get(route);
+      expect(page.status).toBe(200);
+      expect(page.contentType).toContain("text/html");
+    }
+    expect((await get("/docs/privacy")).text).toContain("complete privacy policy");
+    expect((await get("/docs/using-vox")).text).toContain("terms of service have not yet been published");
+    expect((await get("/docs/support")).text).toContain("Issues are public");
+  });
+
   it("returns readable homepage HTML, metadata, and discovery files without JavaScript", async () => {
     const {postId} = await seedPublicRecord();
     const homepage = await get("/");
