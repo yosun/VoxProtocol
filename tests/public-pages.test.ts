@@ -119,7 +119,12 @@ describe("public HTTP pages", () => {
     }
     expect((await get("/docs/privacy")).text).toContain("complete privacy policy");
     expect((await get("/docs/using-vox")).text).toContain("terms of service have not yet been published");
-    expect((await get("/docs/support")).text).toContain("Issues are public");
+    const privacy = await get("/docs/privacy");
+    const support = await get("/docs/support");
+    expect(privacy.text).toContain('href="mailto:yc@aimagical.com"');
+    expect(support.text).toContain('href="mailto:yc@aimagical.com"');
+    expect(support.text).toContain("Issues are public");
+    expect(support.text).not.toContain("support contact has not yet been published");
   });
 
   it("returns readable homepage HTML, metadata, and discovery files without JavaScript", async () => {
