@@ -51,7 +51,7 @@
     "@vitejs/plugin-react": "4.4.1",
     "tsx": "4.19.4",
     "typescript": "5.8.3",
-    "vite": "6.4.5",
+    "vite": "6.4.6",
     "vitest": "4.1.12"
   },
   "dependencies": {
@@ -60,7 +60,7 @@
     "@google-cloud/storage": "7.22.0",
     "@google-cloud/tasks": "6.2.0",
     "@solana/web3.js": "1.98.4",
-    "fastify": "5.12.7",
+    "fastify": "5.12.8",
     "react": "19.1.0",
     "react-dom": "19.1.0",
     "tweetnacl": "1.0.3",
@@ -72,12 +72,17 @@
       "jayson": "5.0.0"
     },
     "google-gax": {
-      "uuid": "11.1.1"
+      "uuid": "11.1.1",
+      "rimraf": "6.1.4"
     },
     "gaxios": {
-      "uuid": "11.1.1"
+      "uuid": "11.1.1",
+      "rimraf": "6.1.4"
     },
     "teeny-request": {
+      "uuid": "11.1.1"
+    },
+    "@solflare-wallet/sdk": {
       "uuid": "11.1.1"
     }
   }

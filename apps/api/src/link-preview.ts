@@ -26,11 +26,15 @@ const FETCH_TIMEOUT_MS = 3500;
 const MAX_REDIRECTS = 3;
 const CACHE_TTL_MS = 5 * 60_000;
 const MAX_CACHE_ENTRIES = 500;
+const MAX_PREVIEWS_PER_POST = 3;
+const MAX_ACTIVE_PREVIEWS = 8;
 const HTTP_URL_PATTERN = /https?:\/\/[^\s<>"'`]+/gi;
 const TRAILING_PUNCTUATION_PATTERN = /[.,!?;:]+$/;
 const TRAILING_CLOSER_PATTERN = /[)}\]]+$/;
 
 const previewCache = new Map<string, {expiresAt: number; value: Promise<LinkPreview | null>}>();
+let activePreviews = 0;
+let activeDnsLookups = 0;
 
 export function extractHttpUrls(text: string, limit = Number.POSITIVE_INFINITY): string[] {
   const urls: string[] = [];
@@ -46,7 +50,7 @@ export function extractHttpUrls(text: string, limit = Number.POSITIVE_INFINITY):
 }
 
 export async function resolveLinkPreviews(text: string): Promise<LinkPreview[]> {
-  const previews = await Promise.all(extractHttpUrls(text).map((url) => resolveLinkPreview(url)));
+  const previews = await Promise.all(extractHttpUrls(text, MAX_PREVIEWS_PER_POST).map((url) => resolveLinkPreview(url)));
   return previews.filter((preview): preview is LinkPreview => preview !== null);
 }
 
@@ -56,7 +60,11 @@ export async function resolveLinkPreview(value: string): Promise<LinkPreview | n
   const cached = previewCache.get(url);
   if (cached && cached.expiresAt > Date.now()) return cached.value;
 
-  const valuePromise = loadLinkPreview(url);
+  // Do not queue unbounded outbound work from public pages. A fallback is
+  // cheap and is deliberately not cached so a later request can try again.
+  if (activePreviews >= MAX_ACTIVE_PREVIEWS || activeDnsLookups >= MAX_ACTIVE_PREVIEWS) return fallbackPreview(url);
+  activePreviews += 1;
+  const valuePromise = loadLinkPreview(url).finally(() => { activePreviews -= 1; });
   previewCache.set(url, {expiresAt: Date.now() + CACHE_TTL_MS, value: valuePromise});
   trimCache();
   return valuePromise;
@@ -178,7 +186,20 @@ async function safeFetchDestination(value: string): Promise<FetchDestination | n
   const family = isIP(hostname);
   if (family === 4 || family === 6) return isPrivateIp(hostname) ? null : {address: hostname, family};
   try {
-    const addresses = await lookup(hostname, {all: true, verbatim: true});
+    // The OS lookup itself cannot be canceled. Keep its slot until it really
+    // settles, even if the public request times out, so timeouts cannot queue
+    // an unbounded number of resolver jobs behind libuv's thread pool.
+    if (activeDnsLookups >= MAX_ACTIVE_PREVIEWS) return null;
+    activeDnsLookups += 1;
+    let pendingLookup: Promise<Array<{address: string; family: number}>>;
+    try { pendingLookup = lookup(hostname, {all: true, verbatim: true}); }
+    catch (error) { activeDnsLookups -= 1; throw error; }
+    const trackedLookup = pendingLookup.finally(() => { activeDnsLookups -= 1; });
+    const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+    const addresses = await Promise.race([
+      trackedLookup,
+      new Promise<never>((_resolve, reject) => timeout.addEventListener("abort", () => reject(new Error("link preview DNS lookup timed out")), {once: true}))
+    ]);
     if (addresses.length === 0 || addresses.some((address) => isPrivateIp(address.address) || address.family !== 4 && address.family !== 6)) return null;
     const address = addresses[0]!;
     return {address: address.address, family: address.family as 4 | 6};
@@ -218,7 +239,10 @@ function isPrivateIp(address: string): boolean {
       }
       return true;
     }
-    return normalized.startsWith("::") || normalized.startsWith("fc") || normalized.startsWith("fd") || normalized.startsWith("fe8") || normalized.startsWith("fe9") || normalized.startsWith("fea") || normalized.startsWith("feb") || normalized.startsWith("ff") || normalized.startsWith("2001:db8") || normalized.startsWith("2001:10");
+    // Restrict native IPv6 to global unicast. Reject 6to4 and Teredo too:
+    // their embedded IPv4 destination can otherwise bypass IPv4 filtering.
+    const firstGroup = Number.parseInt(normalized.split(":")[0] || "0", 16);
+    return firstGroup < 0x2000 || firstGroup > 0x3fff || normalized.startsWith("2002:") || normalized.startsWith("2001::") || normalized.startsWith("2001:0:") || normalized.startsWith("2001:db8") || normalized.startsWith("2001:10");
   }
   return true;
 }

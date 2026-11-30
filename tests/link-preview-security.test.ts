@@ -7,7 +7,7 @@ const transport = vi.hoisted(() => ({lookup: vi.fn(), request: vi.fn()}));
 vi.mock("node:dns/promises", () => ({lookup: transport.lookup}));
 vi.mock("node:http", async (importOriginal) => ({...await importOriginal<typeof import("node:http")>(), request: transport.request}));
 vi.mock("node:https", async (importOriginal) => ({...await importOriginal<typeof import("node:https")>(), request: transport.request}));
-import {resolveLinkPreview} from "../apps/api/src/link-preview.js";
+import {resolveLinkPreview, resolveLinkPreviews} from "../apps/api/src/link-preview.js";
 
 function response(body = "<title>Public destination</title>", statusCode = 200, headers: Record<string, string> = {"content-type": "text/html"}) {
   return Object.assign(Readable.from([Buffer.from(body)]), {statusCode, headers});
@@ -106,7 +106,7 @@ describe("link preview network boundaries", () => {
   });
 
   it("rejects mixed public/private DNS answers and expanded private IPv6", async () => {
-    for (const [index, privateAddress] of ["127.0.0.1", "10.0.0.1", "169.254.169.254", "0:0:0:0:0:0:0:1", "0:0:0:0:0:ffff:a00:1", "fd00::1", "fe80::1"].entries()) {
+    for (const [index, privateAddress] of ["127.0.0.1", "10.0.0.1", "169.254.169.254", "0:0:0:0:0:0:0:1", "0:0:0:0:0:ffff:a00:1", "fd00::1", "fe80::1", "64:ff9b::a00:1", "2002:0a00:0001::1", "2001:0000:1234::1"].entries()) {
       transport.lookup.mockResolvedValueOnce([{address: "8.8.8.8", family: 4}, {address: privateAddress, family: privateAddress.includes(":") ? 6 : 4}]);
       await resolveLinkPreview(`https://mixed-dns-${index}.test/`);
     }
@@ -122,4 +122,50 @@ describe("link preview network boundaries", () => {
     await resolveLinkPreview("https://redirect-loop.test/");
     expect(transport.request).toHaveBeenCalledTimes(4);
   });
+
+  it("limits fetched previews per post", async () => {
+    const previews = await resolveLinkPreviews(Array.from({length: 10}, (_, index) => `https://post-limit-${index}.test/`).join(" "));
+    expect(previews).toHaveLength(3);
+    expect(transport.request).toHaveBeenCalledTimes(3);
+  });
+
+  it("caps concurrent work and does not cache overload fallbacks", async () => {
+    let finishLookups!: (value: {address: string; family: number}[]) => void;
+    const pendingLookup = new Promise<{address: string; family: number}[]>((resolve) => { finishLookups = resolve; });
+    transport.lookup.mockReturnValue(pendingLookup);
+    const first = Array.from({length: 8}, (_, index) => resolveLinkPreview(`https://busy-${index}.test/`));
+    const fallback = await resolveLinkPreview("https://busy-overflow.test/");
+    expect(fallback?.title).toBe("busy-overflow.test");
+    expect(transport.lookup).toHaveBeenCalledTimes(8);
+    finishLookups([{address: "8.8.8.8", family: 4}]);
+    await Promise.all(first);
+    expect(transport.request).toHaveBeenCalledTimes(8);
+    expect((await resolveLinkPreview("https://busy-overflow.test/"))?.title).toBe("Public destination");
+    expect(transport.request).toHaveBeenCalledTimes(9);
+  });
+
+  it("bounds timed-out DNS work until the underlying resolver settles", async () => {
+    const controllers: AbortController[] = [];
+    vi.spyOn(AbortSignal, "timeout").mockImplementation(() => {
+      const controller = new AbortController();
+      controllers.push(controller);
+      return controller.signal;
+    });
+    let finishLookups!: (value: {address: string; family: number}[]) => void;
+    const pendingLookup = new Promise<{address: string; family: number}[]>((resolve) => { finishLookups = resolve; });
+    transport.lookup.mockReturnValue(pendingLookup);
+    const first = Array.from({length: 8}, (_, index) => resolveLinkPreview(`https://stalled-dns-${index}.test/`));
+    expect(transport.lookup).toHaveBeenCalledTimes(8);
+    for (const controller of controllers) controller.abort();
+    await Promise.all(first);
+    const blocked = await resolveLinkPreview("https://stalled-overflow.test/");
+    expect(blocked?.title).toBe("stalled-overflow.test");
+    expect(transport.lookup).toHaveBeenCalledTimes(8);
+    finishLookups([{address: "8.8.8.8", family: 4}]);
+    await pendingLookup;
+    await Promise.resolve();
+    expect((await resolveLinkPreview("https://stalled-overflow.test/"))?.title).toBe("Public destination");
+    expect(transport.lookup).toHaveBeenCalledTimes(9);
+  });
+
 });

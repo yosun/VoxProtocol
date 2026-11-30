@@ -3,6 +3,7 @@ import {videoBriefPrompt, base64UrlToBytes, canonicalBytes, computeFirstPartyRea
 import {useConnectedWallet, useWalletStatus, useWallets} from "@solana/kit-plugin-wallet/react";
 import {ApiError, api, type AgentRecord, type PostRecord, type RealizeCapabilities, type RealizeCommissionStatus, type RealizeFunding, type RealizeProvenance, type RealizeQuote, type RealizeRightsAgreement} from "./api.js";
 import {getRealizeIdentity, signRealizeRequest, type RealizeIdentity} from "./realize-identity.js";
+import {getHumanAccountIdentity} from "./human-account.js";
 import {checkSolanaTransaction, directFundingAuthorization, PaymentQuoteExpiredError, recoverUsdcPayment, sendRealizeEscrowPayment, sendRealizeEscrowRefund, sendUsdcPayment, walletRejected, type UsdcPaymentAttempt} from "./solana-payment.js";
 import {configuredWalletCluster, solanaWalletClient, walletChainForCluster} from "./solana-wallet.js";
 import {WalletConnectDialog} from "./WalletConnectDialog.js";
@@ -13,6 +14,7 @@ import {readFinancialCheckpoint, withFinancialLock, writeFinancialCheckpoint, ty
 
 type RealizeStyle = "cinematic" | "portrait" | "documentary" | "ambient" | "special";
 type PaymentProgress = "preparing" | "wallet_approval" | "solana_confirmation" | "vox_verification";
+type CheckoutRecovery = "unknown" | "browser" | "separate" | "account";
 type SavedCheckout = {version: 2; originPostId: string; creatorId: string; description: string; style: RealizeStyle; duration: number; resolution?: string; testVideo?: boolean; idempotencyKey: string; requestId: string; commissionId?: string; transactionSignature?: string; paymentAttempt?: UsdcPaymentAttempt; financialAttemptId?: string; financialPredecessor?: string; refundTransactionSignature?: string; transactionUrl?: string; publicAttribution?: string; nftPublicationConsent?: boolean};
 const CHECKOUT_KEY = "vox.realize.v1.checkout";
 const CHECKPOINTS_KEY = "vox.realize.v1.checkpoints";
@@ -24,6 +26,16 @@ const STYLE_OPTIONS: Array<{value: RealizeStyle; label: string}> = [
   {value: "cinematic", label: "Cinematic"}, {value: "portrait", label: "Portrait"},
   {value: "documentary", label: "Documentary"}, {value: "ambient", label: "Ambient"}, {value: "special", label: "Special"}
 ];
+
+function CheckoutRecoveryNotice({recovery}: {recovery: CheckoutRecovery}) {
+  return <div className="checkout-recovery-notice" role="note" aria-label="Checkout access and recovery">
+    <strong>Keep access to your checkout</strong>
+    {recovery === "account" ? <span>This checkout uses your VOX account identity. Keep the matching account recovery file and its passphrase safe. Your Solana wallet alone cannot restore access to your orders.</span>
+      : recovery === "separate" ? <span>This checkout uses a private identity separate from your current VOX account. Your current account’s recovery file will not restore it. Clearing site data or losing this device may make the order inaccessible; your Solana wallet alone cannot restore access.</span>
+      : recovery === "browser" ? <span>This checkout identity is saved in this browser; no VOX account is currently stored here. Clearing site data or losing this device may make the order inaccessible. A different account’s recovery file or your Solana wallet cannot restore it.</span>
+      : <span>Your checkout identity is saved in this browser. Clearing site data or losing this device may make the order inaccessible. A different VOX account’s recovery file or your Solana wallet cannot restore it.</span>}
+  </div>;
+}
 
 function validSavedCheckout(value: unknown): value is SavedCheckout {
   if (!value || typeof value !== "object") return false;
@@ -225,6 +237,7 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
   const initialPrompt = initialBrief?.prompt ?? (post.intent.content.video_brief ? videoBriefPrompt(post.intent.content.video_brief) : realizePromptFromSearch(window.location.search));
   const initialDescription = savedCheckout?.commissionId && savedCheckout.description.trim() ? savedCheckout.description : initialPrompt ?? post.intent.content.text;
   const [identity, setIdentity] = useState<RealizeIdentity>();
+  const [checkoutRecovery, setCheckoutRecovery] = useState<CheckoutRecovery>("unknown");
   const [creatorId, setCreatorId] = useState(savedCheckout?.creatorId ?? post.intent.agent_id);
   const [capabilities, setCapabilities] = useState<RealizeCapabilities>();
   const [options, setOptions] = useState<VideoOptions>();
@@ -310,6 +323,15 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
     void api.health().then((value) => { if (active) setHealth(value); }).catch((reason: unknown) => { if (active) setError(checkoutError(reason)); });
     return () => { active = false; };
   }, []);
+
+  useEffect(() => {
+    if (!identity) return;
+    let active = true;
+    void getHumanAccountIdentity().then((account) => {
+      if (active) setCheckoutRecovery(!account ? "browser" : account.humanId === identity.humanId ? "account" : "separate");
+    }).catch(() => { if (active) setCheckoutRecovery("unknown"); });
+    return () => { active = false; };
+  }, [identity]);
 
   useEffect(() => {
     let active = true;
@@ -900,6 +922,7 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
         </div>}
       </>}
       {quoteError && !quote && <p className="quote-inline-error" role="alert">{quoteError}</p>}
+      <CheckoutRecoveryNotice recovery={checkoutRecovery} />
       <button type="button" className="primary-button wide quote-request-button" onClick={() => void requestQuote()} disabled={busy || restoringCommission || paymentPending || identityLoading || !identity || !capabilitiesReady || !rights || (!!commissionStatus?.commission.accepted_quote_hash && !quoteExpired)}>
         {busy && !quote ? "Getting your price…" : quote ? "Update my price" : testVideoMode ? "Get demo price" : "Get my price"}
       </button>
@@ -913,6 +936,7 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
       {!quoteMatches && <p className="quote-stale" role="status">The creator or video details changed. Get an updated price to continue.</p>}
       {!currentTermsMatchQuote && <p className="quote-stale" role="alert">This price does not match the active usage terms. Please get an updated quote.</p>}
       {quoteError && <p className="quote-inline-error" role="alert">{quoteError}</p>}
+      <CheckoutRecoveryNotice recovery={checkoutRecovery} />
       <label className="consent-row quote-consent"><input type="checkbox" checked={rightsReviewed} onChange={(event) => setRightsReviewed(event.target.checked)} disabled={!currentTermsMatchQuote || !!commissionStatus?.commission.accepted_quote_hash} /><span>I agree to the usage terms and this price.</span></label>
       <label className="consent-row quote-consent"><input type="checkbox" checked={nftPublicationConsent} onChange={(event) => setNftPublicationConsent(event.target.checked)} disabled={!!commissionStatus?.commission.accepted_quote_hash} /><span>Publish my finished video as a public NFT.</span></label>
       <p className="tiny muted">If selected, anyone can view the video and NFT metadata. Your connected wallet is visible on-chain, including its payment and ownership history. Your generation prompt is not included in the NFT metadata.</p>
