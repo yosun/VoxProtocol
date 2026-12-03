@@ -331,7 +331,9 @@ async function main(){
     },{},PROGRAM))]));
     console.log("Local validator adversarial checks passed: config authority, wrong mint/program, account and PDA substitution, quote-domain/payout replay, timeout/refund authorization, N-way claims, and duplicate settlement/withdrawal.");
   }finally{
-    (connection as unknown as {_rpcWebSocket:{close:()=>void}})._rpcWebSocket.close();
+    const socket=(connection as unknown as {_rpcWebSocket:{setAutoReconnect:(enabled:boolean)=>void;close:()=>void}})._rpcWebSocket;
+    socket.setAutoReconnect(false);
+    socket.close();
     validator.kill("SIGINT");
     await new Promise<void>(resolveExit=>{
       if(validator.exitCode!==null)return resolveExit();
