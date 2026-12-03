@@ -73,6 +73,33 @@ firestoreDescribe("Firestore emulator transactional integration", () => {
     await database.terminate();
   });
 
+  it("pages past older allocated commissions to find delivery work", async () => {
+    const store = newStore();
+    const prefix = `queue-${randomUUID()}`;
+    const refs = Array.from({length: 26}, (_, index) => database.collection("vox_realize_commissions").doc(`${prefix}-${index}`));
+    try {
+      const batch = database.batch();
+      for (let index = 0; index < refs.length; index += 1) {
+        const allocated = index < refs.length - 1;
+        batch.set(refs[index]!, {
+          commission: {commission_id: `${prefix}-${index}`, state: "COMPLETED"},
+          settlement_status: allocated ? "allocated" : "pending",
+          ...(allocated ? {provenance_record_id: "provenance", fulfillment_result: {status: "completed", outputs: []}} : {}),
+          created_at: allocated ? "1900-01-01T00:00:00.000Z" : "1900-01-02T00:00:00.000Z",
+          updated_at: allocated ? "1900-01-01T00:00:00.000Z" : "1900-01-02T00:00:00.000Z"
+        });
+      }
+      await batch.commit();
+      const result = await store.listRealizeCommissions(2);
+      expect(result.map((record) => record.commission.commission_id)).toContain(`${prefix}-25`);
+      expect(result.some((record) => record.commission.commission_id.startsWith(prefix) && record.settlement_status === "allocated")).toBe(false);
+    } finally {
+      const cleanup = database.batch();
+      for (const ref of refs) cleanup.delete(ref);
+      await cleanup.commit();
+    }
+  });
+
   it("reserves DM sender/client IDs globally, checks legacy records, and pages equal-time history", async () => {
     const first = newStore(); const second = newStore();
     const timestamp = now();

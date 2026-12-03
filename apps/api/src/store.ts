@@ -14,6 +14,7 @@ import {UsernameConflict} from "./errors.js";
 import {canonicalUsername, isReservedUsername} from "./usernames.js";
 import {reserveRightsVersion, mergeRightsAcceptances} from "./rights-versions.js";
 import {assertImmutableRealizePaymentEvidence} from "./realize-integrity.js";
+import {needsRealizeReconciliation} from "./realize-allocation.js";
 
 function clone<T>(value: T): T {
   return structuredClone(value);
@@ -1094,7 +1095,7 @@ export class MemoryStore implements VoxStore {
     const paymentReserve = boundedLimit > 2 ? Math.max(1, Math.floor(boundedLimit / 5)) : 0;
     const generationReserve = boundedLimit - deliveryReserve - paymentReserve;
     const byAge = (left: RealizeCommissionRecord, right: RealizeCommissionRecord) => left.updated_at.localeCompare(right.updated_at) || left.commission.commission_id.localeCompare(right.commission.commission_id);
-    const group = (states: Set<string>) => [...this.realizeCommissions.values()].filter((record) => states.has(record.commission.state)).sort(byAge);
+    const group = (states: Set<string>) => [...this.realizeCommissions.values()].filter((record) => states.has(record.commission.state) && needsRealizeReconciliation(record)).sort(byAge);
     const generation = group(generationStates);
     const selectedGeneration = generation.slice(0, generationReserve);
     let remaining = boundedLimit - selectedGeneration.length;

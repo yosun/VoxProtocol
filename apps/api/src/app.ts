@@ -1,4 +1,5 @@
 import Fastify, { type FastifyInstance } from "fastify";
+import {isFullyAllocated} from "./realize-allocation.js";
 import {isIP} from "node:net";
 import cors from "@fastify/cors";
 import {z} from "zod";
@@ -1122,6 +1123,8 @@ async function processRealizeSettlement(context: AppContext, input: RealizeCommi
     const settledIds = new Set(settledPayoutIds);
     const settledAmountFromIds = quote.payout_recipients.filter((recipient) => settledIds.has(recipient.payout_id)).reduce((total, recipient) => total + BigInt(recipient.amount_usdc_atomic), 0n);
     if (response.failed_payout_ids.some((payoutId) => !payoutIds.has(payoutId)) || settledPayoutIds.some((payoutId) => !payoutIds.has(payoutId)) || settledIds.size !== settledPayoutIds.length || [...settledIds].some((payoutId) => failedIds.has(payoutId)) || settledPayoutIds.length > 0 && settledAmount !== settledAmountFromIds || settledAmount !== undefined && settledAmount > quoteTotal || settledAmount !== undefined && settledAmount > 0n && settledPayoutIds.length === 0) throw new Error("settlement adapter response names an unknown, duplicate, conflicting, or incorrectly valued payout, or omits payout evidence for a positive settled amount");
+    const treasuryDestination = current.direct_funding && `${current.direct_funding.network_id}:${current.direct_funding.destination_owner}`;
+    if (treasuryDestination && quote.payout_recipients.some((recipient) => recipient.destination === treasuryDestination && settledIds.has(recipient.payout_id))) throw new Error("settlement adapter cannot report treasury-held allocations as external payouts");
     const normalizedResponse = {...response, settled_payout_ids: settledPayoutIds};
     if (response.status === "settled" && settledAmount === quoteTotal && response.failed_payout_ids.length === 0) {
       const updated = updatedRealizeCommission(current, {state: "SETTLED", payment_state: "settled", fulfillment_state: "completed"}, {settlement_response: normalizedResponse, settlement_status: "settled", failure_reason: ""});
@@ -1133,6 +1136,11 @@ async function processRealizeSettlement(context: AppContext, input: RealizeCommi
       // Retain the exact failed payout evidence for operator reconciliation.
       const updated = updatedRealizeCommission(current, {}, {settlement_response: normalizedResponse, settlement_status: "failed", failure_reason: "recipient payout failed after successful delivery; payout resolution requires operator review"});
       return context.store.updateRealizeCommission(updated, current.updated_at);
+    }
+    if (isFullyAllocated(current, quote, normalizedResponse)) {
+      // Funds held by the treasury remain liabilities, not external payouts.
+      const heldPayoutIds = quote.payout_recipients.filter((payout) => payout.destination === treasuryDestination).map((payout) => payout.payout_id);
+      return await context.store.updateRealizeCommission(updatedRealizeCommission(current, {}, {settlement_response: normalizedResponse, held_payout_ids: heldPayoutIds, settlement_status: "allocated", failure_reason: ""}), current.updated_at);
     }
     const partial = response.status === "partial" || response.status === "failed" || settledAmount !== undefined && settledAmount !== 0n;
     const mismatch = response.status === "settled" && settledAmount !== quoteTotal;
@@ -1184,7 +1192,7 @@ async function finalizeRealizeFulfillment(context: AppContext, current: RealizeC
     try { saved = await context.store.updateRealizeCommission(withProvenance, saved.updated_at); }
     catch { saved = await context.store.getRealizeCommission(saved.commission.commission_id) ?? saved; }
   }
-  saved = await provisionRealizeNfts(context, saved, quote, result, provenance.provenance_record_id);
+  saved = await tryProvisionRealizeNfts(context, saved, quote, result, provenance.provenance_record_id);
   return processRealizeSettlement(context, saved);
 }
 
@@ -1416,9 +1424,9 @@ async function reconcileRealizeCommission(context: AppContext, record: RealizeCo
     if (current.fulfillment_result && !current.provenance_record_id) return finalizeRealizeFulfillment(context, current, current.fulfillment_result);
     if (current.fulfillment_result && current.provenance_record_id && context.nftService && (!current.nft_media_ids || current.nft_media_ids.length !== current.fulfillment_result.outputs.length)) {
       const quote = current.commission.quote_id ? await context.store.getRealizeQuote(current.commission.quote_id) : undefined;
-      if (quote) current = await provisionRealizeNfts(context, current, quote, current.fulfillment_result, current.provenance_record_id);
+      if (quote) current = await tryProvisionRealizeNfts(context, current, quote, current.fulfillment_result, current.provenance_record_id);
     }
-    if (current.settlement_status !== "settled") return processRealizeSettlement(context, current);
+    if (current.settlement_status !== "settled" && current.settlement_status !== "allocated") return processRealizeSettlement(context, current);
   }
   if (current.commission.state === "REFUND_PENDING") return runRealizeRefund(context, current);
   return current;
@@ -1452,9 +1460,25 @@ async function provisionRealizeNfts(context: AppContext, current: RealizeCommiss
     mediaIds.push(media.media_id);
   }
   if (mediaIds.length === 0 || mediaIds.every((mediaId, index) => current.nft_media_ids?.[index] === mediaId)) return current;
-  const updated = updatedRealizeCommission(current, {}, {nft_media_ids: mediaIds});
+  const updated = updatedRealizeCommission(current, {}, {nft_media_ids: mediaIds, nft_provisioning_error: ""});
   try { return await context.store.updateRealizeCommission(updated, current.updated_at); }
   catch { return await context.store.getRealizeCommission(current.commission.commission_id) ?? current; }
+}
+
+async function tryProvisionRealizeNfts(context: AppContext, current: RealizeCommissionRecord, quote: import("@vox/protocol").RealizeQuoteV1, result: import("@vox/protocol").FulfillmentResultV1, provenanceRecordId?: string): Promise<RealizeCommissionRecord> {
+  try {
+    return await provisionRealizeNfts(context, current, quote, result, provenanceRecordId);
+  } catch {
+    // Optional publication must not block an already verified customer video or
+    // settlement. Keep a non-sensitive diagnostic and retry through the queue.
+    const latest = await context.store.getRealizeCommission(current.commission.commission_id) ?? current;
+    if (latest.nft_provisioning_error) return latest;
+    try {
+      return await context.store.updateRealizeCommission(updatedRealizeCommission(latest, {}, {nft_provisioning_error: "NFT publication is pending retry"}), latest.updated_at);
+    } catch {
+      return await context.store.getRealizeCommission(current.commission.commission_id) ?? latest;
+    }
+  }
 }
 
 async function provisionLegacyNft(context: AppContext, record: RealizationRecord): Promise<RealizationRecord> {
@@ -3008,7 +3032,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     }
     const quote = current.commission.quote_id ? await context.store.getRealizeQuote(current.commission.quote_id) : undefined;
     const funding = await realizeFundingResponse(context, current);
-    return reply.send({commission: current.commission, ...(quote ? {quote} : {}), ...(current.payment_intent ? {payment_intent: current.payment_intent} : {}), ...(funding ? {funding} : {}), ...(current.fulfillment_result ? {fulfillment_result: current.fulfillment_result} : {}), settlement_status: current.settlement_status, ...(current.settlement_response ? {settlement_response: current.settlement_response} : {}), ...(current.provenance_record_id ? {provenance_record_id: current.provenance_record_id} : {}), ...(current.nft_media_ids ? {nft_media_ids: current.nft_media_ids} : {}), ...(current.resolution_outcome ? {resolution_outcome: current.resolution_outcome} : {}), ...(current.resolution_reason ? {resolution_reason: current.resolution_reason} : {}), ...(current.failure_evidence ? {failure_evidence: current.failure_evidence} : {}), ...(current.resolution_events?.length ? {resolution_events: current.resolution_events} : {}), ...(current.refund_response ? {refund_response: current.refund_response} : {}), ...(current.failure_reason ? {failure_reason: current.failure_reason} : {})});
+    return reply.send({commission: current.commission, ...(quote ? {quote} : {}), ...(current.payment_intent ? {payment_intent: current.payment_intent} : {}), ...(funding ? {funding} : {}), ...(current.fulfillment_result ? {fulfillment_result: current.fulfillment_result} : {}), settlement_status: current.settlement_status, ...(current.settlement_response ? {settlement_response: current.settlement_response} : {}), ...(current.held_payout_ids ? {held_payout_ids: current.held_payout_ids} : {}), ...(current.provenance_record_id ? {provenance_record_id: current.provenance_record_id} : {}), ...(current.nft_media_ids ? {nft_media_ids: current.nft_media_ids} : {}), ...(current.resolution_outcome ? {resolution_outcome: current.resolution_outcome} : {}), ...(current.resolution_reason ? {resolution_reason: current.resolution_reason} : {}), ...(current.failure_evidence ? {failure_evidence: current.failure_evidence} : {}), ...(current.resolution_events?.length ? {resolution_events: current.resolution_events} : {}), ...(current.refund_response ? {refund_response: current.refund_response} : {}), ...(current.failure_reason ? {failure_reason: current.failure_reason} : {})});
   });
 
   app.get("/v1/nft/media/:mediaId", async (request, reply) => {
@@ -3143,7 +3167,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     const commissionId = (request.params as {commissionId: string}).commissionId;
     const current = await context.store.getRealizeCommission(commissionId);
     if (!current) throw new HttpError(404, "commission_not_found", "commission not found");
-    if (current.commission.state === "SETTLED" && current.settlement_status === "settled") {
+    if (current.commission.state === "SETTLED" && current.settlement_status === "settled" || current.commission.state === "COMPLETED" && current.settlement_status === "allocated") {
       return reply.send({commission_id: commissionId, commission_state: current.commission.state, settlement_status: current.settlement_status, ...(current.settlement_response ? {settlement_response: current.settlement_response} : {})});
     }
     if (current.commission.state !== "COMPLETED" || current.commission.payment_state !== "captured" || !current.funding_signature || !current.funding_verified_at || current.fulfillment_result?.status !== "completed" || !current.provenance_record_id) {

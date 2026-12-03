@@ -118,7 +118,9 @@ export function projectCharacterAccountTransaction(
   const settledIds = new Set(allPayoutsSettled ? quote.payout_recipients.map((payout) => payout.payout_id) : response?.settled_payout_ids ?? []);
   const failedIds = new Set(response?.failed_payout_ids ?? []);
   // A delivered order can acknowledge a treasury liability without an external transfer.
-  const treasuryPayouts = quote.payout_recipients.filter((payout) => heldAtPlatformTreasury(payout.destination, quote.network_id!, treasuryOwner));
+  // Historical funding pins the original treasury even if runtime config changes.
+  const fundingTreasury = record.funding_signature && record.funding_verified_at && record.direct_funding?.network_id === quote.network_id && record.direct_funding?.accepted_quote_hash === acceptedQuoteHash ? record.direct_funding.destination_owner : treasuryOwner;
+  const treasuryPayouts = quote.payout_recipients.filter((payout) => heldAtPlatformTreasury(payout.destination, quote.network_id!, fundingTreasury));
   const acknowledgedHeld = record.resolution_outcome === "fulfilled" && record.commission.state === "COMPLETED" &&
     record.commission.payment_state === "captured" && Boolean(record.funding_signature && record.funding_verified_at) &&
     record.settlement_instruction?.settlement_id === response?.settlement_id && !!response?.settlement_id &&
@@ -130,7 +132,7 @@ export function projectCharacterAccountTransaction(
     recipient_id: payout.recipient_id,
     amount_usdc_atomic: payout.amount_usdc_atomic,
     ...(payout.destination ? {destination: payout.destination} : {}),
-    custody: !payout.destination ? "unknown" : heldAtPlatformTreasury(payout.destination, quote.network_id!, treasuryOwner) ? "platform_treasury" : "external_wallet",
+    custody: !payout.destination ? "unknown" : heldAtPlatformTreasury(payout.destination, quote.network_id!, fundingTreasury) ? "platform_treasury" : "external_wallet",
     status: heldIds.has(payout.payout_id) ? "held" : settledIds.has(payout.payout_id) ? "settled" : failedIds.has(payout.payout_id) ? "failed" : "pending"
   }));
   const available = sum(ownerRows.filter((payout) => payout.custody === "platform_treasury" && (payout.status === "held" || payout.status === "settled")).map((payout) => payout.amount_usdc_atomic));
