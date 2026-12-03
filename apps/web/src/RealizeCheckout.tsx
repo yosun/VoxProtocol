@@ -479,9 +479,9 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
     try {
       if (saved.commissionId) {
         const signer = await getCheckoutRecoveryIdentity(saved.commissionerId);
-        await refreshStatus(saved.commissionId, signer);
-        setIdentity(signer);
         saveCheckout({...saved, commissionerId: signer.humanId});
+        setIdentity(signer);
+        await refreshStatus(saved.commissionId, signer);
       }
     }
     finally { setRestoringCommission(false); }
