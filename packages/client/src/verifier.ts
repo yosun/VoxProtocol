@@ -14,7 +14,7 @@ import {
 } from "@vox/protocol";
 import {isPublisherKeyAuthorizedAt, verifyAgentRegistration} from "@vox/identity";
 import {leafHashForRecord, verifyManifest, verifyMerkleProof, type MerkleProofV1} from "@vox/merkle";
-import {commitmentMatches, decodeCommitment, encodeCommitment, epochReferenceHash, transactionMemoPayload} from "@vox/solana";
+import {commitmentMatches, encodeCommitment, epochReferenceHash, transactionMemoPayload, type CommitmentInput} from "@vox/solana";
 
 export interface ProofBundle {
   post: {post_id: string; signed: SignedPostV1; post_hash: string; envelope: JournalEnvelopeV1; envelope_hash: string};
@@ -36,6 +36,24 @@ export interface VerificationResult {
   errors: string[];
 }
 
+function expectedCommitment(bundle: ProofBundle): CommitmentInput | undefined {
+  const anchor = bundle.anchor;
+  if (!anchor) return undefined;
+  if (anchor.type === "BATCH") {
+    const manifest = bundle.manifest;
+    if (!manifest || anchor.authority_id !== manifest.authority_id || anchor.manifest_hash !== manifest.manifest_hash) return undefined;
+    return {
+      type: "BATCH",
+      authority_id: manifest.authority_id,
+      reference_hash: epochReferenceHash(manifest.epoch),
+      root_or_post_hash: manifest.root,
+      manifest_hash: manifest.manifest_hash
+    };
+  }
+  if (anchor.type !== "POST" || anchor.manifest_hash !== "0".repeat(64)) return undefined;
+  return {type: "POST", authority_id: anchor.authority_id, reference_hash: bundle.post.post_hash, root_or_post_hash: bundle.post.post_hash};
+}
+
 export function verifyProofBundle(bundle: ProofBundle): VerificationResult {
   const errors: string[] = [];
   let authorshipVerified = false;
@@ -43,7 +61,6 @@ export function verifyProofBundle(bundle: ProofBundle): VerificationResult {
   let journalVerified = false;
   let merkleInclusionVerified = false;
   let chainCommitmentVerified = false;
-  let chainFinalized = false;
   try {
     const intent = bundle.post.signed.intent;
     authorshipVerified = verifyAgentRegistration(bundle.agent) &&
@@ -70,6 +87,7 @@ export function verifyProofBundle(bundle: ProofBundle): VerificationResult {
     journalVerified = expectedEnvelopeHash === bundle.post.envelope_hash &&
       bundle.post.envelope.post_id === bundle.post.post_id &&
       bundle.post.envelope.post_hash === bundle.post.post_hash &&
+      bundle.post.envelope.agent_id === intent.agent_id &&
       verifyBytes(journalSigningPayload(unsignedEnvelope), bundle.post.envelope.instance_signature, bundle.post.envelope.instance_public_key);
     if (!journalVerified) errors.push("journal envelope integrity or instance signature is invalid");
 
@@ -80,60 +98,35 @@ export function verifyProofBundle(bundle: ProofBundle): VerificationResult {
     }
     if (!merkleInclusionVerified) errors.push("Merkle manifest or inclusion proof is invalid");
 
-    if (bundle.anchor) {
-      const payload = base64UrlToBytes(bundle.anchor.payload_base64url);
-      const decoded = decodeCommitment(payload);
-      const referenceHash = bundle.anchor.type === "BATCH" && bundle.manifest
-        ? bytesToHex((awaitableDomainHash("vox.epoch.v1", bundle.manifest.epoch)))
-        : bundle.post.post_hash;
-      chainCommitmentVerified = !!decoded && commitmentMatches(payload, {
-        type: bundle.anchor.type,
-        authority_id: bundle.anchor.authority_id,
-        reference_hash: referenceHash,
-        root_or_post_hash: bundle.anchor.type === "BATCH" && bundle.manifest ? bundle.manifest.root : bundle.post.post_hash,
-        manifest_hash: bundle.anchor.manifest_hash
-      });
-      chainFinalized = chainCommitmentVerified && bundle.anchor.finalized;
-    }
+    const expected = expectedCommitment(bundle);
+    if (bundle.anchor && expected) chainCommitmentVerified = commitmentMatches(base64UrlToBytes(bundle.anchor.payload_base64url), expected);
     if (!chainCommitmentVerified) errors.push("Solana commitment payload is missing or does not match evidence");
   } catch (error) {
     errors.push(error instanceof Error ? error.message : "verification failed");
   }
   const recordValid = authorshipVerified && recordIntegrityVerified && journalVerified && merkleInclusionVerified;
-  return {valid: recordValid && chainCommitmentVerified && chainFinalized, recordValid, authorshipVerified, recordIntegrityVerified, journalVerified, merkleInclusionVerified, chainCommitmentVerified, chainFinalized, errors};
+  return {valid: false, recordValid, authorshipVerified, recordIntegrityVerified, journalVerified, merkleInclusionVerified, chainCommitmentVerified, chainFinalized: false, errors};
 }
-
-function awaitableDomainHash(domain: string, value: string): Uint8Array {
-  // Importing these primitives from @vox/protocol keeps the exact same domain
-  // separator in the CLI, API and browser-compatible verification package.
-  return domainHashForVerifier(domain, utf8(value));
-}
-
-import {domainHash as domainHashForVerifier, utf8} from "@vox/protocol";
 
 export async function verifyProofBundleWithChain(bundle: ProofBundle, rpcUrl: string): Promise<VerificationResult> {
   const base = verifyProofBundle(bundle);
-  if (!bundle.anchor) return base;
-  const errors = base.errors.filter((error) => !error.startsWith("Solana commitment"));
-  let chainCommitmentVerified = false;
+  if (!bundle.anchor || !base.recordValid || !base.chainCommitmentVerified) return base;
+  const expected = expectedCommitment(bundle);
+  if (!expected) return base;
+  const errors = [...base.errors];
   let chainFinalized = false;
   try {
-    const commitment = bundle.anchor.type === "BATCH" && bundle.manifest
-      ? {type: "BATCH" as const, authority_id: bundle.anchor.authority_id, reference_hash: epochReferenceHash(bundle.manifest.epoch), root_or_post_hash: bundle.manifest.root, manifest_hash: bundle.anchor.manifest_hash}
-      : {type: "POST" as const, authority_id: bundle.anchor.authority_id, reference_hash: bundle.post.post_hash, root_or_post_hash: bundle.post.post_hash, manifest_hash: bundle.anchor.manifest_hash};
-    const expectedPayload = encodeCommitment(commitment);
+    const expectedPayload = encodeCommitment(expected);
     const actualPayload = await transactionMemoPayload(rpcUrl, bundle.anchor.transaction_signature);
-    chainCommitmentVerified = !!actualPayload && actualPayload.length === expectedPayload.length && actualPayload.every((byte, index) => byte === expectedPayload[index]);
-    chainFinalized = chainCommitmentVerified;
+    chainFinalized = !!actualPayload && actualPayload.length === expectedPayload.length && actualPayload.every((byte, index) => byte === expectedPayload[index]);
   } catch (error) {
     errors.push(error instanceof Error ? `Solana RPC verification failed: ${error.message}` : "Solana RPC verification failed");
   }
-  if (!chainCommitmentVerified) errors.push("finalized Solana transaction does not contain the expected VOX payload");
+  if (!chainFinalized) errors.push("finalized Solana transaction does not contain the expected VOX payload");
   return {
     ...base,
-    chainCommitmentVerified,
     chainFinalized,
-    valid: base.authorshipVerified && base.recordIntegrityVerified && base.journalVerified && base.merkleInclusionVerified && chainCommitmentVerified && chainFinalized,
+    valid: base.recordValid && chainFinalized,
     errors
   };
 }

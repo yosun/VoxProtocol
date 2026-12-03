@@ -434,7 +434,12 @@ async function renderDocument(data: PageData, options: PublicRouteOptions): Prom
 }
 
 function pageResponse(reply: FastifyReply, html: string, statusCode = 200): unknown {
-  return reply.code(statusCode).type("text/html; charset=utf-8").header("cache-control", "public, max-age=60, stale-while-revalidate=300").send(html);
+  return reply.code(statusCode).type("text/html; charset=utf-8").headers({
+    "cache-control": "public, max-age=60, stale-while-revalidate=300",
+    "content-security-policy": "script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+    "referrer-policy": "strict-origin-when-cross-origin",
+    "x-content-type-options": "nosniff"
+  }).send(html);
 }
 
 async function buildHomePage(options: PublicRouteOptions, title = "VOX.gold | Nobody's Real. Everyone's Online.", query?: string): Promise<string> {

@@ -13,7 +13,7 @@ Each acceptance signs the canonical agreement terms hash, version, party ID, sig
 ## Agreement and lookup API
 
 - `POST /v1/rights/agreements` creates an unaccepted version 1 proposal.
-- `POST /v1/rights/agreements/{id}/versions` proposes a change to the active version.
+- `POST /v1/rights/agreements/{id}/versions` proposes a change to the active version. Include exactly one version-bound acceptance from a proposer authorized by the prior agreement in the new agreement’s `acceptances` array. The same signer must be a required acceptor of the new terms. An authorized amendment can replace a legacy pending proposal that has no acceptances.
 - `POST /v1/rights/agreements/{id}/versions/{version}/acceptances` records one signed party acceptance.
 - `POST /v1/rights/agreements/{id}/versions/{version}/termination` records a termination signed by every required party.
 - `GET /v1/rights/agreements/{id}` returns a versioned agreement, acceptance evidence, current state, and audit history.

@@ -399,6 +399,12 @@ describe("Mainnet SPL USDC Realize payment rail", () => {
     const oneDollarCommission = {commission_id: oneDollarQuote.commission_id, quote_id: oneDollarQuote.quote_id, accepted_quote_hash: oneDollarQuote.canonical_quote_hash} as never;
     const authorization = await rail.prepareFunding({quote: oneDollarQuote, commission: oneDollarCommission, payerWallet: payer, authorizedIssuerPublicKey: "unused"});
     expect(authorization.amount_usdc_atomic).toBe("1000000");
+    const verifyTransfer = vi.fn(async () => ({finalized: true, matched: true, usdc_mint: MAINNET_USDC_MINT, destination_token_account: treasuryTokenAccount, amount_atomic: "1000000"}));
+    const raisedFloor = new MainnetSplUsdcRealizePaymentRail({rpcUrl: "https://rpc.example.test", treasuryTokenAccount, treasuryOwner,
+      minPaymentAtomic: "2000000", maxPaymentAtomic: "3000000", getGenesisHash: async () => SOLANA_MAINNET_GENESIS_HASH, verifyTransfer});
+    await expect(raisedFloor.prepareFunding({quote: oneDollarQuote, commission: oneDollarCommission, payerWallet: payer, authorizedIssuerPublicKey: "unused"})).rejects.toThrow("minimum payment");
+    await expect(raisedFloor.verifyFunding(authorization, mainnetSignature, payer)).resolves.toMatchObject({finalized: true, matched: true});
+    expect(verifyTransfer).toHaveBeenCalledWith(expect.objectContaining({amount_atomic: authorization.amount_usdc_atomic, transaction_signature: mainnetSignature}));
   });
 
   it("fails closed for wrong-network quotes, excessive prices, and an RPC serving the wrong cluster", async () => {

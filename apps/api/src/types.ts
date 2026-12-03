@@ -407,6 +407,7 @@ export interface NftMintRecord {
   explorer_url?: string;
   signed_transaction?: string;
   nonce?: string;
+  signer_address?: string;
   blockhash?: string;
   last_valid_block_height?: number;
   next_attempt_at?: string;

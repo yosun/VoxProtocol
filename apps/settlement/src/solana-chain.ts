@@ -11,7 +11,7 @@ import {
 } from "@solana/spl-token";
 import {MEMO_PROGRAM_ID, verifyFinalizedUsdcTransfer} from "@vox/solana";
 import {REALIZE_MAX_RECIPIENTS_PER_TRANSACTION, REALIZE_MAX_TRANSACTION_BYTES} from "@vox/protocol";
-import {MAINNET_GENESIS_HASH, MAINNET_NETWORK_ID, MAINNET_USDC_MINT, solanaAddressForNetwork, type MainnetSettlementChain, type PreparedSettlementBatch, type RefundRequest, type SettlementTransfer, SettlementError} from "./engine.js";
+import {MAINNET_GENESIS_HASH, MAINNET_NETWORK_ID, MAINNET_PROTOCOL_MAX_ATOMIC, MAINNET_USDC_MINT, solanaAddressForNetwork, type MainnetSettlementChain, type PreparedSettlementBatch, type RefundRequest, type SettlementTransfer, SettlementError} from "./engine.js";
 
 export interface SolanaSettlementOptions {
   rpcUrl: string;
@@ -99,20 +99,23 @@ export class SolanaMainnetSettlementChain implements MainnetSettlementChain {
     return solanaMainnetPayoutAddress(destination) === this.owner.toBase58();
   }
 
-  async prepareBatch(input: {recordId: string; batchIndex: number; attemptNumber: number; transfers: SettlementTransfer[]}): Promise<PreparedSettlementBatch> {
+  async prepareBatch(input: {recordId: string; batchIndex: number; attemptNumber: number; transfers: SettlementTransfer[]; verifiedRefund?: true}): Promise<PreparedSettlementBatch> {
     if (!input.recordId || input.recordId.length > 512 || !Number.isSafeInteger(input.batchIndex) || input.batchIndex < 0 || !Number.isSafeInteger(input.attemptNumber) || input.attemptNumber < 1) {
       throw new SettlementError(400, "invalid_transaction_identity", "settlement transaction must identify its record, batch, and attempt");
     }
+    // Refunds return a previously verified transfer to its original payer, even
+    // when the limit for new checkouts was lowered after the original payment.
+    const limit = input.verifiedRefund ? MAINNET_PROTOCOL_MAX_ATOMIC : this.options.maxPaymentAtomic;
     const normalizedTransfers = input.transfers.map((transfer) => {
       return {...transfer, destination: solanaMainnetPayoutAddress(transfer.destination)};
     });
-    if (!normalizedTransfers.length || normalizedTransfers.length > REALIZE_MAX_RECIPIENTS_PER_TRANSACTION || normalizedTransfers.some((transfer) => !/^[1-9][0-9]{0,19}$/.test(transfer.amount_usdc_atomic) || BigInt(transfer.amount_usdc_atomic) > this.options.maxPaymentAtomic || !/^[A-Za-z0-9:._-]{1,256}$/.test(transfer.payout_id))) {
+    if (!normalizedTransfers.length || normalizedTransfers.length > REALIZE_MAX_RECIPIENTS_PER_TRANSACTION || normalizedTransfers.some((transfer) => !/^[1-9][0-9]{0,19}$/.test(transfer.amount_usdc_atomic) || BigInt(transfer.amount_usdc_atomic) > limit || !/^[A-Za-z0-9:._-]{1,256}$/.test(transfer.payout_id))) {
       throw new SettlementError(400, "invalid_payout", "settlement payout is invalid");
     }
     if (normalizedTransfers.some((transfer) => transfer.destination === this.owner.toBase58())) throw new SettlementError(409, "treasury_liability", "treasury-owned allocations must remain liabilities and cannot be submitted as payouts");
     await this.ensureTreasury();
     const total = normalizedTransfers.reduce((sum, transfer) => sum + BigInt(transfer.amount_usdc_atomic), 0n);
-    if (total > this.options.maxPaymentAtomic) throw new SettlementError(400, "payment_limit_exceeded", "settlement batch exceeds the configured payment limit");
+    if (total > limit) throw new SettlementError(400, "payment_limit_exceeded", "settlement batch exceeds the configured payment limit");
     const base = {
       batch_index: input.batchIndex,
       attempt_number: input.attemptNumber,

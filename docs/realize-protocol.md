@@ -86,7 +86,7 @@ The following VOX Realize routes are implemented alongside the legacy hosted rea
 | `POST /v1/realize/webhooks/populi` | `FulfillmentResultV1` and Populi HMAC headers below | Idempotent callback acknowledgment |
 | `POST /v1/internal/realize/reconcile` | Optional `{limit}` | Reconciles expiry, generation timeouts, refunds, and settlement |
 | `POST /v1/rights/agreements` | Unaccepted `RevenueRightsAgreementV1` version 1 | Proposed agreement and canonical terms hash |
-| `POST /v1/rights/agreements/{id}/versions` | Unaccepted next agreement version | Proposed immutable version |
+| `POST /v1/rights/agreements/{id}/versions` | Next agreement version with the authorized proposer’s signed acceptance | Proposed immutable version |
 | `POST /v1/rights/agreements/{id}/versions/{version}/acceptances` | `RightsAgreementAcceptanceV1` | Updated acceptance evidence and active status when complete |
 | `POST /v1/rights/agreements/{id}/versions/{version}/termination` | `RightsAgreementTerminationV1` | Terminated agreement after all required signatures |
 | `GET /v1/rights/lookup?subject_type=...&subject_id=...` | None | Agreements and effective status for a scope |

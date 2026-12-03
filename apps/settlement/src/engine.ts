@@ -7,6 +7,7 @@ import type {SettlementBatchRecord, SettlementLedger, SettlementRecord, Settleme
 
 export const MAINNET_USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 export const MAINNET_GENESIS_HASH = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+export const MAINNET_PROTOCOL_MAX_ATOMIC = 10_000_000_000n;
 export const MAINNET_NETWORK_ID = "solana:mainnet-beta";
 
 const atomic = z.string().regex(/^[1-9][0-9]{0,19}$/).refine((value) => BigInt(value) <= 18_446_744_073_709_551_615n);
@@ -50,7 +51,7 @@ export interface MainnetSettlementChain {
   isTreasuryDestination(destination: string): boolean;
   ensureTreasury(): Promise<void>;
   verifyFunding(input: RefundRequest): Promise<boolean>;
-  prepareBatch(input: {recordId: string; batchIndex: number; attemptNumber: number; transfers: SettlementTransfer[]}): Promise<PreparedSettlementBatch>;
+  prepareBatch(input: {recordId: string; batchIndex: number; attemptNumber: number; transfers: SettlementTransfer[]; verifiedRefund?: true}): Promise<PreparedSettlementBatch>;
   executeBatch(batch: PreparedSettlementBatch): Promise<"prepared" | "finalized" | "failed" | "uncertain">;
 }
 
@@ -85,7 +86,7 @@ function assertTerminalTransactionEvidence(batch: SettlementBatchRecord): void {
 
 export class RealizeSettlementProcessor {
   constructor(private readonly ledger: SettlementLedger, private readonly chain: MainnetSettlementChain, private readonly maxPaymentAtomic: bigint) {
-    if (maxPaymentAtomic <= 0n || maxPaymentAtomic > 10_000_000_000n) throw new Error("Mainnet settlement payment limit is invalid");
+    if (maxPaymentAtomic <= 0n || maxPaymentAtomic > MAINNET_PROTOCOL_MAX_ATOMIC) throw new Error("Mainnet settlement payment limit is invalid");
   }
 
   async requestSettlement(raw: unknown, idempotencyKey: string) {
@@ -115,7 +116,7 @@ export class RealizeSettlementProcessor {
     try { request = RefundRequestSchema.parse(raw); }
     catch { throw new SettlementError(400, "invalid_refund", "refund request is invalid"); }
     if (idempotencyKey !== request.idempotency_key) throw new SettlementError(400, "idempotency_key_mismatch", "Idempotency-Key must match idempotency_key");
-    if (amount(request.amount_usdc_atomic) > this.maxPaymentAtomic) throw new SettlementError(400, "payment_limit_exceeded", "refund exceeds the configured payment limit");
+    if (amount(request.amount_usdc_atomic) > MAINNET_PROTOCOL_MAX_ATOMIC) throw new SettlementError(400, "payment_limit_exceeded", "refund exceeds the Mainnet protocol limit");
     if (request.payment_reference !== "vox:realize:payment:" + request.payment_intent_id + ":" + request.accepted_quote_hash || request.idempotency_key !== "vox:refund:" + request.commission_id + ":" + request.accepted_quote_hash) throw new SettlementError(400, "refund_binding_mismatch", "refund identifiers do not match the original payment intent and accepted quote");
     await this.chain.ensureTreasury();
     if (!await this.chain.verifyFunding(request)) throw new SettlementError(402, "funding_unverified", "original Mainnet USDC payment could not be verified for refund");
@@ -237,13 +238,13 @@ export class RealizeSettlementProcessor {
   private async progressBatch(recordId: string, batchIndex: number, transfers: SettlementTransfer[], allowRefundReplacement = false) {
     let batch = await this.ledger.getBatch(recordId, batchIndex);
     if (!batch) {
-      const prepared = await this.chain.prepareBatch({recordId, batchIndex, attemptNumber: 1, transfers});
+      const prepared = await this.chain.prepareBatch({recordId, batchIndex, attemptNumber: 1, transfers, ...(allowRefundReplacement ? {verifiedRefund: true} : {})});
       batch = await this.ledger.createBatchIfAbsent(recordId, prepared);
     }
     assertTerminalTransactionEvidence(batch);
     if (batch.status === "failed" && allowRefundReplacement) {
       if ((batch.attempt_number ?? 1) >= 3) return batch;
-      const prepared = await this.chain.prepareBatch({recordId, batchIndex, attemptNumber: (batch.attempt_number ?? 1) + 1, transfers});
+      const prepared = await this.chain.prepareBatch({recordId, batchIndex, attemptNumber: (batch.attempt_number ?? 1) + 1, transfers, verifiedRefund: true});
       batch = await this.ledger.replaceFailedBatch(recordId, batch.transaction_signature, prepared);
     }
     if (batch.status === "finalized" || batch.status === "failed") return batch;

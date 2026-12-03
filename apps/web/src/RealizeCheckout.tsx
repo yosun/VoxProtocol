@@ -2,7 +2,7 @@ import React, {useCallback, useEffect, useMemo, useRef, useState} from "react";
 import {videoBriefPrompt, base64UrlToBytes, canonicalBytes, computeFirstPartyRealizeRightsPolicyHash, computeRevenueRightsAgreementHash, concatBytes, REALIZE_COMMISSIONER_ROLE_PARTY_ID, ProvenanceRecordV1Schema, RealizeQuoteV1Schema, verifyBytes, verifyRealizeQuoteSignature, utf8} from "@vox/protocol";
 import {useConnectedWallet, useWalletStatus, useWallets} from "@solana/kit-plugin-wallet/react";
 import {ApiError, api, type AgentRecord, type PostRecord, type RealizeCapabilities, type RealizeCommissionStatus, type RealizeFunding, type RealizeProvenance, type RealizeQuote, type RealizeRightsAgreement} from "./api.js";
-import {getRealizeIdentity, signRealizeRequest, type RealizeIdentity} from "./realize-identity.js";
+import {getCheckoutRecoveryIdentity, getRealizeIdentity, signRealizeRequest, type RealizeIdentity} from "./realize-identity.js";
 import {getHumanAccountIdentity} from "./human-account.js";
 import {checkSolanaTransaction, directFundingAuthorization, PaymentQuoteExpiredError, recoverUsdcPayment, sendRealizeEscrowPayment, sendRealizeEscrowRefund, sendUsdcPayment, walletRejected, type UsdcPaymentAttempt} from "./solana-payment.js";
 import {configuredWalletCluster, solanaWalletClient, walletChainForCluster} from "./solana-wallet.js";
@@ -15,7 +15,7 @@ import {readFinancialCheckpoint, withFinancialLock, writeFinancialCheckpoint, ty
 type RealizeStyle = "cinematic" | "portrait" | "documentary" | "ambient" | "special";
 type PaymentProgress = "preparing" | "wallet_approval" | "solana_confirmation" | "vox_verification";
 type CheckoutRecovery = "unknown" | "browser" | "separate" | "account";
-type SavedCheckout = {version: 2; originPostId: string; creatorId: string; description: string; style: RealizeStyle; duration: number; resolution?: string; testVideo?: boolean; idempotencyKey: string; requestId: string; commissionId?: string; transactionSignature?: string; paymentAttempt?: UsdcPaymentAttempt; financialAttemptId?: string; financialPredecessor?: string; refundTransactionSignature?: string; transactionUrl?: string; publicAttribution?: string; nftPublicationConsent?: boolean};
+type SavedCheckout = {version: 2; originPostId: string; creatorId: string; description: string; style: RealizeStyle; duration: number; resolution?: string; testVideo?: boolean; idempotencyKey: string; requestId: string; commissionId?: string; commissionerId?: string; transactionSignature?: string; paymentAttempt?: UsdcPaymentAttempt; financialAttemptId?: string; financialPredecessor?: string; refundTransactionSignature?: string; transactionUrl?: string; publicAttribution?: string; nftPublicationConsent?: boolean};
 const CHECKOUT_KEY = "vox.realize.v1.checkout";
 const CHECKPOINTS_KEY = "vox.realize.v1.checkpoints";
 type CheckoutCheckpoints = {version: 1; latestByPost: Record<string, string>; entries: Record<string, SavedCheckout>};
@@ -476,7 +476,14 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
     setPendingRefundSignature(saved.refundTransactionSignature);
     setTransactionUrl(saved.transactionUrl);
     setRestoringCommission(true);
-    try { if (saved.commissionId && identity) await refreshStatus(saved.commissionId, identity); }
+    try {
+      if (saved.commissionId) {
+        const signer = await getCheckoutRecoveryIdentity(saved.commissionerId);
+        saveCheckout({...saved, commissionerId: signer.humanId});
+        setIdentity(signer);
+        await refreshStatus(saved.commissionId, signer);
+      }
+    }
     finally { setRestoringCommission(false); }
   }
 
@@ -561,9 +568,13 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
     if (!testVideoMode && (!options.durations.includes(duration) || options.resolutions.length > 0 && !options.resolutions.includes(resolution))) { setQuoteError("Choose one of the available video settings."); return; }
     if (testVideoMode && !testVideoCapabilityAvailable) { setQuoteError("The prerecorded checkout is not available yet."); return; }
     if (capabilityLoading || rights.status !== "active") { setQuoteError("This creator’s checkout is still getting ready. Try again in a moment."); return; }
-    const covered = rights.policy_mode === "first_party" || rights.agreement.parties.some((party) => party.party_id === identity.humanId && party.role === "commissioner") || rights.agreement.parties.some((party) => party.party_id === REALIZE_COMMISSIONER_ROLE_PARTY_ID && party.role === "commissioner");
-    if (!covered) { setQuoteError("This creator’s active rights terms do not enable private checkout yet."); return; }
     setBusy(true);
+    let signer: RealizeIdentity;
+    try { signer = await getRealizeIdentity(); }
+    catch (reason) { setQuoteError(checkoutError(reason)); setBusy(false); return; }
+    const covered = rights.policy_mode === "first_party" || rights.agreement.parties.some((party) => (party.party_id === signer.humanId || party.party_id === REALIZE_COMMISSIONER_ROLE_PARTY_ID) && party.role === "commissioner");
+    if (!covered) { setQuoteError("This creator’s active rights terms do not enable private checkout yet."); setBusy(false); return; }
+    setIdentity(signer);
     setError("");
     setQuote(undefined);
     setCommissionId(undefined);
@@ -577,20 +588,20 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
     const pricingRequestId = `vox:pricing:${crypto.randomUUID()}`;
     const params = testVideoMode ? {...REALIZE_TEST_VIDEO_REQUEST} : {[options.descriptionField]: cleanDescription, ...(options.supportsStyle ? {style} : {}), duration_seconds: duration, ...(options.resolutions.length ? {resolution} : {})};
     const agreementReference = rightsPolicyId(rights);
-    const createBody = {commissioner_id: identity.humanId, creator_id: creatorId, capability_id: selectedCapability.capability_id, requested_generation_parameters: params, rights_agreement_reference: agreementReference, source_post_id: post.post_id};
-    const savedBase: SavedCheckout = {version: 2, originPostId: post.post_id, creatorId, description: cleanDescription, style, duration: testVideoMode ? REALIZE_TEST_VIDEO_REQUEST.duration_seconds : duration, resolution: testVideoMode ? REALIZE_TEST_VIDEO_REQUEST.resolution : resolution, testVideo: testVideoMode, idempotencyKey, requestId: pricingRequestId, ...(financialRecord.current ? {financialPredecessor: financialRecord.current.commissionId} : {})};
+    const createBody = {commissioner_id: signer.humanId, creator_id: creatorId, capability_id: selectedCapability.capability_id, requested_generation_parameters: params, rights_agreement_reference: agreementReference, source_post_id: post.post_id};
+    const savedBase: SavedCheckout = {version: 2, originPostId: post.post_id, creatorId, description: cleanDescription, style, duration: testVideoMode ? REALIZE_TEST_VIDEO_REQUEST.duration_seconds : duration, resolution: testVideoMode ? REALIZE_TEST_VIDEO_REQUEST.resolution : resolution, testVideo: testVideoMode, idempotencyKey, requestId: pricingRequestId, commissionerId: signer.humanId, ...(financialRecord.current ? {financialPredecessor: financialRecord.current.commissionId} : {})};
     saveCheckout(savedBase);
     try {
       const createPath = "/v1/realize/commissions";
       const signedCreateBody = {request: createBody, idempotency_key: idempotencyKey};
-      const commission = await api.createRealizeCommission(createBody, idempotencyKey, await signRealizeRequest(identity, "POST", createPath, signedCreateBody));
+      const commission = await api.createRealizeCommission(createBody, idempotencyKey, await signRealizeRequest(signer, "POST", createPath, signedCreateBody));
       setCommissionId(commission.commission_id);
       saveCheckout({...savedBase, commissionId: commission.commission_id});
       const pricingBody = {
         protocol_version: "realize/1",
         request_id: pricingRequestId,
         commission_id: commission.commission_id,
-        requester_id: identity.humanId,
+        requester_id: signer.humanId,
         creator_id: creatorId,
         capability_id: selectedCapability.capability_id,
         ...(testVideoMode ? {generation_provider_id: REALIZE_TEST_VIDEO_PROVIDER_ID} : capabilities?.generation_provider_ids.find((providerId) => providerId !== REALIZE_TEST_VIDEO_PROVIDER_ID) ? {generation_provider_id: capabilities.generation_provider_ids.find((providerId) => providerId !== REALIZE_TEST_VIDEO_PROVIDER_ID)} : {}),
@@ -598,7 +609,7 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
         rights_agreement_reference: agreementReference,
         requested_at: new Date().toISOString()
       };
-      const quotes = await api.requestRealizeQuote(pricingBody, await signRealizeRequest(identity, "POST", "/v1/realize/pricing-requests", pricingBody));
+      const quotes = await api.requestRealizeQuote(pricingBody, await signRealizeRequest(signer, "POST", "/v1/realize/pricing-requests", pricingBody));
       const issued = quotes.quotes[0];
       const trusted = health ?? await api.health();
       if (!health) setHealth(trusted);
@@ -625,7 +636,7 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
       const path = `${commissionPath(commissionId)}/accept-quote`;
       // Acceptance may succeed even when its response or the following status
       // request is lost. Retain the exact consent sent before crossing that boundary.
-      saveCheckout({version: 2, originPostId: post.post_id, creatorId, description: description.trim(), style, duration, resolution, testVideo: testVideoMode, idempotencyKey: loadSavedCheckout(post.post_id, commissionId)?.idempotencyKey ?? crypto.randomUUID(), requestId: quote.pricing_request_id, commissionId, nftPublicationConsent, ...(financialRecord.current ? {financialPredecessor: financialRecord.current.commissionId} : {}), ...(publicConsent && publicAttribution.trim() ? {publicAttribution: publicAttribution.trim()} : {})});
+      saveCheckout({version: 2, originPostId: post.post_id, creatorId, description: description.trim(), style, duration, resolution, testVideo: testVideoMode, idempotencyKey: loadSavedCheckout(post.post_id, commissionId)?.idempotencyKey ?? crypto.randomUUID(), requestId: quote.pricing_request_id, commissionId, commissionerId: identity.humanId, nftPublicationConsent, ...(financialRecord.current ? {financialPredecessor: financialRecord.current.commissionId} : {}), ...(publicConsent && publicAttribution.trim() ? {publicAttribution: publicAttribution.trim()} : {})});
       const accepted = await api.acceptRealizeQuote(commissionId, body, await signRealizeRequest(identity, "POST", path, body));
       setFunding(accepted.funding);
       const updated = await refreshStatus(commissionId, identity);

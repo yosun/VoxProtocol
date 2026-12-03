@@ -90,6 +90,7 @@ interface EscrowSnapshot extends EscrowProgress {
 }
 
 export interface EscrowVerification {
+  escrow_status?: EscrowProgress["status"];
   finalized: boolean;
   matched: boolean;
   reason?: string;
@@ -238,9 +239,9 @@ export class DevnetRealizeEscrowClient implements RealizePaymentRail<EscrowFundi
     };
   }
 
-  private async snapshot(funding: EscrowFundingAuthorization): Promise<EscrowSnapshot | undefined> {
+  private async snapshot(funding: EscrowFundingAuthorization, commitment: "confirmed" | "finalized" = "confirmed"): Promise<EscrowSnapshot | undefined> {
     if (funding.program_id !== this.network.programId || funding.usdc_mint !== this.network.usdcMint || funding.network_id !== this.network.clusterIdentity) throw new Error("Funding authorization targets a different Devnet profile");
-    const info = await this.connection.getAccountInfo(new PublicKey(funding.escrow), "confirmed");
+    const info = await this.connection.getAccountInfo(new PublicKey(funding.escrow), commitment);
     if (!info) return undefined;
     const snapshot = decodeEscrow(info.owner.toBase58(), funding.program_id, info.data);
     const config = await this.config();
@@ -276,7 +277,7 @@ export class DevnetRealizeEscrowClient implements RealizePaymentRail<EscrowFundi
       const escrowIndex = keys.findIndex((key) => key.toBase58() === funding.escrow);
       if (payerIndex < 0 || payerIndex >= message.header.numRequiredSignatures || programIndex < 0 || escrowIndex < 0) continue;
       const hasFund = message.compiledInstructions.some((instruction) => {
-        if (instruction.programIdIndex !== programIndex || !instruction.accountKeyIndexes.includes(escrowIndex)) return false;
+        if (instruction.programIdIndex !== programIndex || instruction.accountKeyIndexes[0] !== payerIndex || instruction.accountKeyIndexes[2] !== escrowIndex) return false;
         return equalBytes(instruction.data.slice(0, 8), FUND_DISCRIMINATOR);
       });
       if (hasFund) return item.signature;
@@ -293,7 +294,7 @@ export class DevnetRealizeEscrowClient implements RealizePaymentRail<EscrowFundi
     if (status.confirmationStatus !== "finalized") return {finalized: false, matched: false, reason: "The funding transaction is awaiting final confirmation."};
     const recorded = await this.findFundingSignature(funding);
     if (recorded !== signature) return {finalized: true, matched: false, reason: "The finalized transaction does not contain the authorized escrow funding instruction."};
-    const snapshot = await this.snapshot(funding);
+    const snapshot = await this.snapshot(funding, "finalized");
     if (!snapshot || snapshot.status !== "Funded" && snapshot.status !== "Fulfilled" && snapshot.status !== "Refundable" && snapshot.status !== "Settled" && snapshot.status !== "Refunded") return {finalized: true, matched: false, reason: "The authorized escrow has not reached its funded state."};
     if (snapshot.payout_count !== funding.payouts.length || snapshot.allocated_usdc_atomic !== funding.amount_usdc_atomic) return {finalized: true, matched: false, reason: "The escrow payout commitment is incomplete."};
     const vaultAddress = new PublicKey(funding.vault);
@@ -301,7 +302,7 @@ export class DevnetRealizeEscrowClient implements RealizePaymentRail<EscrowFundi
     if (!vaultInfo || !vaultInfo.owner.equals(TOKEN_PROGRAM_ID)) return {finalized: true, matched: false, reason: "The escrow vault is not a classic USDC token account."};
     const vault = unpackAccount(vaultAddress, vaultInfo, TOKEN_PROGRAM_ID);
     if (!vault.mint.equals(new PublicKey(funding.usdc_mint)) || !vault.owner.equals(new PublicKey(funding.escrow)) || (snapshot.status !== "Settled" && snapshot.status !== "Refunded" && vault.amount.toString() !== funding.amount_usdc_atomic)) return {finalized: true, matched: false, reason: "The escrow vault balance does not match the accepted total."};
-    return {finalized: true, matched: true};
+    return {finalized: true, matched: true, escrow_status: snapshot.status};
   }
 
   async attestFulfillment(funding: EscrowFundingAuthorization, fulfillmentHash: string, success: boolean): Promise<string> {

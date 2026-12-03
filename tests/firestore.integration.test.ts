@@ -194,6 +194,25 @@ firestoreDescribe("Firestore emulator transactional integration", () => {
     await second.releaseNftChain("monad:testnet", "nft-worker-c");
   });
 
+  it("commits only one set of signed bytes for a signer nonce across mint records", async () => {
+    const stores = [newStore(), newStore()];
+    const timestamp = now();
+    const signer = "0x" + createHash("sha256").update(randomUUID()).digest("hex").slice(0, 40);
+    const mints = await Promise.all(stores.map((store, index) => store.createNftMint({
+      mint_id: "nonce-race:" + randomUUID(), media_id: "media:" + index, owner_id: "human:" + index,
+      next_attempt_at: "2100-01-01T00:00:00.000Z",
+      chain: "monad:testnet", state: "queued", metadata_uri: "https://example.test/metadata",
+      metadata_hash: "a".repeat(64), attempts: 0, created_at: timestamp, updated_at: timestamp
+    })));
+    const results = await Promise.allSettled(mints.map((mint, i) => stores[i]!.updateNftMint({
+      ...mint, state: "signed", nonce: "0", signer_address: signer,
+      signed_transaction: "mock-bytes-" + i, transaction_id: "mock-hash-" + i
+    }, mint.updated_at)));
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    const loser = results.findIndex((result) => result.status === "rejected");
+    expect(await stores[loser]!.getNftMint(mints[loser]!.mint_id)).toMatchObject({state: "queued"});
+  });
+
   it("keeps NFT wallet bindings and finalized states immutable even within the same millisecond", async () => {
     const first = newStore();
     const second = newStore();
@@ -224,6 +243,11 @@ firestoreDescribe("Firestore emulator transactional integration", () => {
     expect(published[1]!.post.envelope.sequence).toBe(1);
 
     const claimInput = {owner_id: "emulator-worker-a", authority_id: "vox:anchor:emulator", epoch: "2026-10-10Z", tier: "free" as const, kind: "BATCH" as const, limit: 10, lease_seconds: 60};
+    // Put a full page of older, ineligible documents ahead of the available claim.
+    const archivedRefs = Array.from({length: 100}, () => database.collection("vox_posts").doc(randomUUID()));
+    const archiveBatch = database.batch();
+    for (const ref of archivedRefs) archiveBatch.create(ref, {accepted_at: "1970-01-01T00:00:00.000Z", publication_status: "withdrawn"});
+    await archiveBatch.commit();
     const claims = await Promise.all([firstStore.claimAnchorCandidates(claimInput), secondStore.claimAnchorCandidates({...claimInput, owner_id: "emulator-worker-b"})]);
     expect(claims.filter((claim) => claim !== undefined)).toHaveLength(1);
     expect(claims.filter((claim) => claim === undefined)).toHaveLength(1);
@@ -238,6 +262,9 @@ firestoreDescribe("Firestore emulator transactional integration", () => {
     const recovered = await secondStore.claimAnchorCandidates({...claimInput, owner_id: "emulator-worker-recovery"});
     expect(recovered?.claim.claim_id).toBe(claimed.claim.claim_id);
     expect(recovered?.claim.owner_id).toBe("emulator-worker-recovery");
+    const cleanup = database.batch();
+    for (const ref of archivedRefs) cleanup.delete(ref);
+    await cleanup.commit();
   });
 
   it("atomically reserves and completes one payment reference under contention", async () => {

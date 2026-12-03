@@ -161,7 +161,7 @@ paths:
       tags: [Rights registry]
       summary: Propose a new immutable agreement version
       operationId: proposeRightsAgreementVersion
-      description: Creates the next version with fresh acceptance evidence. The previous active version remains effective until the new version is fully accepted.
+      description: Creates the next version with exactly one signed acceptance from a proposer authorized by the prior agreement. The previous active version remains effective until the new version is fully accepted.
       requestBody:
         required: true
         content:
@@ -1841,7 +1841,7 @@ paths:
                               amount_usdc_atomic: {type: string}
                               destination: {type: string}
                               custody: {type: string, enum: [platform_treasury, external_wallet, unknown]}
-                              status: {type: string, enum: [pending, settled, failed]}
+                              status: {type: string, enum: [pending, held, settled, failed]}
                         created_at: {type: string, format: date-time}
                         updated_at: {type: string, format: date-time}
                   reconciliation:

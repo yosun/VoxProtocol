@@ -1,4 +1,5 @@
 import Fastify, { type FastifyInstance } from "fastify";
+import {isIP} from "node:net";
 import cors from "@fastify/cors";
 import {z} from "zod";
 import {
@@ -89,7 +90,7 @@ import { createDefaultAvatarAssetStore, type AvatarAssetStore } from "./avatar-s
 import { createDefaultDirectMessageMediaStore, type DirectMessageMediaStore } from "./direct-message-media-store.js";
 import { AVATAR_MAX_UPLOAD_BYTES, processAvatar } from "./avatar-processing.js";
 import { KeyHistoryConflict } from "./key-history.js";
-import type {AgentProfileRecord, AnchorBatchRecord, AnchorClaimPatch, AvatarAssetReference, CommissionRequestEvent, CommissionRequestRecord, FollowRecord, PaymentRecord, QuoteRecord, RealizationRecord, RealizeCommissionRecord, RealizeFailureEvidence, RealizeRefundApproval, RealizeResolutionAuditEvent, RightsAgreementRecord, StoredPost, VoxStore} from "./types.js";
+import type {AgentProfileRecord, AnchorBatchRecord, AnchorClaimPatch, AvatarAssetReference, CommissionRequestEvent, CommissionRequestRecord, FeedPage, FollowRecord, PaymentRecord, QuoteRecord, RealizationRecord, RealizeCommissionRecord, RealizeFailureEvidence, RealizeRefundApproval, RealizeResolutionAuditEvent, RightsAgreementRecord, StoredPost, VoxStore} from "./types.js";
 import { verifyProofBundle, type ProofBundle } from "./verifier.js";
 import { AsyncMutex } from "./mutex.js";
 import {ConversationConflict, registerConversationRoutes, validateConversationPost} from "./conversations.js";
@@ -262,6 +263,12 @@ function parseBody<T>(schema: {safeParse(value: unknown): {success: true; data: 
   const parsed = schema.safeParse(body);
   if (!parsed.success) throw new HttpError(400, "invalid_request", parsed.error.issues.map((issue) => `${issue.path.map(String).join(".")}: ${issue.message}`).join("; "));
   return parsed.data;
+}
+
+function publicPostPage(page: FeedPage): FeedPage {
+  if (!page.next_cursor) return page;
+  const [accepted_at, post_id] = page.next_cursor.split("|");
+  return {...page, next_cursor: encodeCursor({accepted_at: accepted_at!, post_id: post_id!})};
 }
 
 function postResponse(post: StoredPost): StoredPost {
@@ -606,7 +613,7 @@ async function activeRealizeRightsAgreement(context: AppContext, configuration: 
   return record;
 }
 
-async function authorizedRightsSigner(context: AppContext, partyId: string, keyId: string, publicKey: string, signedAt: string): Promise<boolean> {
+async function authorizedRightsSigner(context: AppContext, partyId: string, keyId: string, publicKey: string, signedAt: string, alsoAt?: string): Promise<boolean> {
   if (partyId.startsWith("vox:human:")) {
     const human = await context.store.getHuman(partyId);
     return !!human && keyId === "root" && human.registration.identity_public_key === publicKey;
@@ -615,7 +622,8 @@ async function authorizedRightsSigner(context: AppContext, partyId: string, keyI
     const agent = await context.store.getAgent(partyId);
     if (!agent) return false;
     if (keyId === "root") return agent.registration.identity_public_key === publicKey;
-    return keyId === `publisher:${publicKey}` && isPublisherKeyAuthorizedAt(agent.registration, publicKey, signedAt);
+    return keyId === `publisher:${publicKey}` && isPublisherKeyAuthorizedAt(agent.registration, publicKey, signedAt)
+      && (alsoAt === undefined || isPublisherKeyAuthorizedAt(agent.registration, publicKey, alsoAt));
   }
   return false;
 }
@@ -1606,18 +1614,31 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     rateMutex: new AsyncMutex()
   };
 
-  const app = Fastify({logger: process.env.NODE_ENV === "production" ? {level: process.env.LOG_LEVEL ?? "info"} : false, bodyLimit: 256 * 1024});
+  const app = Fastify({
+    logger: process.env.NODE_ENV === "production" ? {level: process.env.LOG_LEVEL ?? "info"} : false,
+    bodyLimit: 256 * 1024,
+    // Cloud Run controls the nearest hop. Earlier forwarded entries cannot be trusted.
+    trustProxy: process.env.K_SERVICE ? (_address, hop) => hop === 0 : false
+  });
   for (const contentType of ["application/octet-stream", "image/jpeg", "image/png", "image/webp", "image/gif", "image/heic", "image/heif", "audio/mpeg", "audio/mp4", "audio/webm", "audio/ogg", "video/mp4", "video/webm", "video/quicktime"]) {
     app.addContentTypeParser(contentType, {parseAs: "buffer"}, (_request, body, done) => done(null, body));
   }
   await app.register(cors, {origin: corsOrigins(options.corsOrigin ?? process.env.VOX_CORS_ORIGIN)});
 
   const requestCounts = new Map<string, {started: number; count: number}>();
+  let nextRateLimitCleanup = 0;
   app.addHook("onRequest", async (request, reply) => {
     reply.header("x-request-id", request.id);
     const now = Date.now();
-    const current = requestCounts.get(request.ip);
-    if (!current || now - current.started >= 60_000) requestCounts.set(request.ip, {started: now, count: 1});
+    if (now >= nextRateLimitCleanup) {
+      for (const [address, window] of requestCounts) {
+        if (now - window.started >= 60_000) requestCounts.delete(address);
+      }
+      nextRateLimitCleanup = now + 60_000;
+    }
+    const address = isIP(request.ip) ? request.ip : request.socket.remoteAddress ?? "unknown";
+    const current = requestCounts.get(address);
+    if (!current || now - current.started >= 60_000) requestCounts.set(address, {started: now, count: 1});
     else {
       current.count += 1;
       if (current.count > 600) throw new HttpError(429, "request_rate_limited", "request rate limit exceeded");
@@ -1658,18 +1679,27 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   app.post("/v1/rights/agreements/:id/versions", async (request, reply) => {
     const agreementId = (request.params as {id: string}).id;
     const agreement = parseBody(RevenueRightsAgreementV1Schema, request.body);
-    if (agreement.agreement_id !== agreementId || agreement.acceptances.length !== 0) throw new HttpError(400, "invalid_agreement_version", "versioned agreement ID must match the route and start without acceptances");
-    const previous = await context.store.getRightsAgreement(agreementId);
+    if (agreement.agreement_id !== agreementId || agreement.version < 2) throw new HttpError(400, "invalid_agreement_version", "amendments must identify the agreement and the next version");
+    const proposer = agreement.acceptances[0];
+    if (agreement.acceptances.length !== 1 || !proposer) throw new HttpError(403, "rights_modification_not_authorized", "include the signed acceptance of an authorized proposer");
+    const previous = await context.store.getRightsAgreement(agreementId, agreement.version - 1);
     if (!previous || previous.status !== "active") throw new HttpError(409, "rights_agreement_not_active", "only the active agreement version may be modified");
-    if (agreement.version !== previous.agreement.version + 1) throw new HttpError(409, "rights_version_conflict", "agreement version must increase by exactly one");
     if (Math.abs(Date.now() - Date.parse(agreement.created_at)) > 5 * 60_000) throw new HttpError(400, "invalid_timestamp", "agreement created_at must be within five minutes of server time");
+    const termsHash = computeRevenueRightsAgreementHash(agreement);
+    if (!previous.agreement.modification_policy.proposer_party_ids.includes(proposer.party_id)) throw new HttpError(403, "rights_modification_not_authorized", "the prior agreement does not authorize this proposer");
+    const acceptedAt = Date.parse(proposer.accepted_at);
+    if (acceptedAt < Date.parse(agreement.created_at) || acceptedAt > Date.now() + 5 * 60_000) throw new HttpError(400, "invalid_timestamp", "amendment signature timestamp is outside the permitted window");
+    if (proposer.terms_hash !== termsHash || !verifyRightsAgreementAcceptance(agreementId, agreement.version, proposer)
+      || !await authorizedRightsSigner(context, proposer.party_id, proposer.key_id, proposer.public_key, proposer.accepted_at, new Date().toISOString())) {
+      throw new HttpError(401, "invalid_rights_acceptance", "amendment authorization is invalid");
+    }
     await validateRightsAgreementProvenance(context, agreement);
     const requiredPriorAcceptors = previous.agreement.modification_policy.required_acceptance_party_ids;
     if (requiredPriorAcceptors.some((partyId) => !agreement.required_acceptance_party_ids.includes(partyId))) throw new HttpError(400, "invalid_modification_policy", "every prior required acceptor must accept modified terms");
     const now = new Date().toISOString();
-    const termsHash = computeRevenueRightsAgreementHash(agreement);
-    const audit = rightsAuditEvent({agreement_id: agreementId, version: agreement.version, kind: "proposed", actor_id: "vox:system:rights-registry", record_hash: termsHash, occurred_at: now, evidence_reference: `prior-version:${previous.agreement.version}`});
-    const record: RightsAgreementRecord = {agreement, terms_hash: termsHash, status: "proposed", audit_history: [audit], created_at: now, updated_at: now};
+    const audit = rightsAuditEvent({agreement_id: agreementId, version: agreement.version, kind: "proposed", actor_id: proposer.party_id, record_hash: termsHash, occurred_at: now, evidence_reference: `prior-version:${previous.agreement.version}`});
+    const accepted = rightsAuditEvent({agreement_id: agreementId, version: agreement.version, kind: "accepted", actor_id: proposer.party_id, record_hash: termsHash, occurred_at: now, evidence_reference: `acceptance:${proposer.signature.slice(0, 24)}`});
+    const record: RightsAgreementRecord = {agreement, terms_hash: termsHash, status: "proposed", audit_history: [audit, accepted], created_at: now, updated_at: now};
     try {
       return reply.code(201).send(await context.store.createRightsAgreement(record));
     } catch (error) {
@@ -1684,7 +1714,6 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     const acceptance = parseBody(RightsAgreementAcceptanceV1Schema, request.body);
     const record = await context.store.getRightsAgreement(agreementId, version);
     if (!record) throw new HttpError(404, "rights_agreement_not_found", "rights agreement version not found");
-    if (record.status !== "proposed") throw new HttpError(409, "rights_agreement_closed", "agreement version is no longer open for acceptance");
     if (!record.agreement.required_acceptance_party_ids.includes(acceptance.party_id)) throw new HttpError(403, "rights_acceptance_not_required", "this party is not a required acceptor for this agreement version");
     if (acceptance.terms_hash !== record.terms_hash) throw new HttpError(409, "rights_terms_hash_mismatch", "acceptance does not bind to this agreement version");
     const acceptedAt = Date.parse(acceptance.accepted_at);
@@ -1695,6 +1724,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
       if (canonicalBytes(existing).toString() === canonicalBytes(acceptance).toString()) return reply.send(record);
       throw new HttpError(409, "rights_acceptance_conflict", "party already accepted different evidence for this version");
     }
+    if (record.status !== "proposed") throw new HttpError(409, "rights_agreement_closed", "agreement version is no longer open for acceptance");
     if (version > 1 && record.agreement.acceptances.length === 0) {
       const prior = await context.store.getRightsAgreement(agreementId, version - 1);
       if (!prior || !prior.agreement.modification_policy.proposer_party_ids.includes(acceptance.party_id)) throw new HttpError(403, "rights_modification_not_authorized", "the first acceptance of a modified version must come from an authorized proposer");
@@ -2331,7 +2361,6 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     const agent = await context.store.getAgent(signed.intent.agent_id);
     if (!agent) throw new HttpError(404, "agent_not_found", "agent must be registered before publishing");
     if (!verifyPostSignature(signed.intent, signed.signature)) throw new HttpError(401, "invalid_signature", "post signature is invalid");
-    if (!isPublisherKeyAuthorizedAt(agent.registration, signed.intent.author_key, signed.intent.created_at)) throw new HttpError(403, "unauthorized_publisher_key", "publisher key was not authorized at post creation time");
     const createdAt = Date.parse(signed.intent.created_at);
     if (!Number.isFinite(createdAt) || createdAt > Date.now() + 10 * 60_000) throw new HttpError(400, "invalid_timestamp", "created_at is too far in the future");
     const postHashBytes = postHash(signed.intent);
@@ -2356,6 +2385,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
       const dependency = dependencyHttpError(error);
       if (dependency) throw dependency;
       const message = errorMessage(error);
+      if (error instanceof HttpError) throw error;
       if (error instanceof ConversationConflict) throw new HttpError(409, "conversation_conflict", message);
       if (message.includes("client_post_id")) throw new HttpError(409, "duplicate_client_post_id", message);
       throw new HttpError(409, "publish_conflict", message);
@@ -2375,7 +2405,8 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     const limit = Math.min(Math.max(Number.parseInt(query.limit ?? "30", 10) || 30, 1), 100);
     const cursor = decodeCursor(query.cursor);
     if (query.cursor && !cursor) throw new HttpError(400, "invalid_cursor", "cursor is malformed");
-    return reply.send(await context.store.listAgentPosts((request.params as {id: string}).id, limit, cursor ? `${cursor.accepted_at}|${cursor.post_id}` : undefined));
+    const page = await context.store.listAgentPosts((request.params as {id: string}).id, limit, cursor ? `${cursor.accepted_at}|${cursor.post_id}` : undefined);
+    return reply.send(publicPostPage(page));
   });
 
   app.get("/v1/feed", async (request, reply) => {
@@ -2384,7 +2415,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     const cursor = decodeCursor(query.cursor);
     if (query.cursor && !cursor) throw new HttpError(400, "invalid_cursor", "cursor is malformed");
     const page = await context.store.feed(limit, cursor ? `${cursor.accepted_at}|${cursor.post_id}` : undefined);
-    return reply.send({...page, ...(page.next_cursor ? {next_cursor: encodeCursor({accepted_at: page.next_cursor.split("|")[0]!, post_id: page.next_cursor.split("|")[1]!})} : {})});
+    return reply.send(publicPostPage(page));
   });
 
   app.get("/v1/search", async (request, reply) => {
@@ -2865,20 +2896,36 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
       if (current.commission.state === "FUNDED") current = await startRealizeFulfillment(context, current);
       return reply.code(202).send(current.commission);
     }
-    if (current.commission.state !== "AWAITING_PAYMENT" || !current.payment_intent || !current.commission.quote_id) throw new HttpError(409, "payment_required", "commission is not awaiting its quote-bound payment");
+    const recoveringExpired = current.commission.state === "EXPIRED" && current.commission.payment_state === "failed" &&
+      current.commission.fulfillment_state === "not_started" && !current.fulfillment_request && !current.resolution_outcome;
+    if ((current.commission.state !== "AWAITING_PAYMENT" && !recoveringExpired) || !current.payment_intent || !current.commission.quote_id) throw new HttpError(409, "payment_required", "commission is not awaiting its quote-bound payment");
     const quote = await context.store.getRealizeQuote(current.commission.quote_id);
     const configuration = quote?.payout_configuration_version ? await context.store.getRealizePayoutConfiguration(current.commission.creator_id, quote.payout_configuration_version) : undefined;
     if (!quote || !configuration || !quote.usdc_mint || !quote.network_id) throw new HttpError(409, "quote_invalid", "accepted quote settlement binding is unavailable");
     assertRealizeQuoteConfiguration(context, quote, configuration);
     // An expired quote does not prove that its transfer never reached the treasury.
     // Verify and durably capture the original payment before deciding its outcome.
-    const funding = current.escrow_funding ?? current.direct_funding;
-    const rail = paymentRailForNetwork(context, quote.network_id, quote.usdc_mint);
-    if (!rail || !funding || funding.payer_wallet !== body.payer_wallet || funding.accepted_quote_hash !== quote.canonical_quote_hash || current.payer_wallet !== body.payer_wallet) throw new HttpError(503, "payment_authorization_missing", "backend-authorized payment funding is unavailable");
+    const funding = current.escrow_funding;
+    const rail = context.devnetRealizeEscrowClient;
+    if (!rail || rail.network.clusterIdentity !== quote.network_id || rail.network.usdcMint !== quote.usdc_mint || !funding || funding.payer_wallet !== body.payer_wallet || funding.accepted_quote_hash !== quote.canonical_quote_hash || current.payer_wallet !== body.payer_wallet) throw new HttpError(503, "payment_authorization_missing", "backend-authorized payment funding is unavailable");
     if (funding.commission_id !== commissionId || funding.quote_id !== quote.quote_id || funding.network_id !== quote.network_id || funding.usdc_mint !== quote.usdc_mint || funding.amount_usdc_atomic !== quote.total_amount_usdc_atomic || current.payment_intent.payment_intent_id !== `vox:payment-intent:${createHash("sha256").update(`${commissionId}\u0000${quote.canonical_quote_hash}`).digest("hex")}` || current.payment_intent.amount_usdc_atomic !== quote.total_amount_usdc_atomic || current.payment_intent.network_id !== quote.network_id || current.payment_intent.accepted_quote_hash !== quote.canonical_quote_hash) throw new HttpError(409, "payment_intent_mismatch", "funding authorization does not match the accepted quote-bound payment intent");
+    if (recoveringExpired) {
+      const expiresAt = Date.parse(quote.expires_at);
+      const acceptedAt = Date.parse(current.rights_reviewed_at ?? "");
+      const intent = current.payment_intent;
+      if (!(acceptedAt >= Date.parse(quote.issued_at) && acceptedAt < expiresAt && expiresAt <= Date.now()) ||
+          quote.commission_id !== commissionId || current.commission.accepted_quote_hash !== quote.canonical_quote_hash ||
+          current.commission.payment_intent_id !== intent.payment_intent_id || intent.commission_id !== commissionId ||
+          intent.quote_id !== quote.quote_id || intent.payer_id !== current.commission.commissioner_id || intent.expires_at !== quote.expires_at ||
+          funding.quote_expires_at !== String(Math.floor(expiresAt / 1000))) {
+        throw new HttpError(409, "payment_intent_mismatch", "expired escrow recovery requires the original accepted quote, intent and on-chain deadline");
+      }
+    }
     const verification = await rail.verifyFunding(funding, body.transaction_signature, body.payer_wallet);
     if (!verification.finalized) throw new HttpError(409, "payment_pending", verification.reason ?? "funding transaction is awaiting final confirmation");
     if (!verification.matched) throw new HttpError(402, "payment_unverified", verification.reason ?? "funding transaction does not match the accepted quote");
+    // The Devnet fund instruction enforces the signed deadline. An already resolved escrow cannot fund a second obligation.
+    if (recoveringExpired && verification.escrow_status !== "Funded") throw new HttpError(409, "escrow_already_resolved", "the expired commission no longer has an unspent funded escrow");
     if (!await context.store.reserveRealizePaymentSignature(body.transaction_signature, commissionId)) throw new HttpError(409, "payment_replayed", "this finalized transaction signature has already funded another Realize commission");
     const capturedIntent = PaymentIntentV1Schema.parse({...current.payment_intent, status: "captured"});
     const fundedAt = new Date().toISOString();

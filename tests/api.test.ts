@@ -73,7 +73,7 @@ describe("publishing vertical slice", () => {
 
   it("preserves historical authorization while appending and routing key updates", async () => {
     app = await buildApp({store: new MemoryStore(), instanceSecretKey: generateKeyPair(new Uint8Array(32).fill(13)).secretKey});
-    const now = new Date().toISOString();
+    const now = new Date(Date.now() - 10_000).toISOString();
     const agent = createAgent({display_name: "History", handle: "history@test.invalid", description: "append-only", issued_at: now}, new Uint8Array(32).fill(14));
     expect((await jsonRequest("/v1/agents", {method: "POST", body: agent.registration})).statusCode).toBe(201);
     const oldPublisher = Object.keys(agent.key_material.publisherSecretKeys)[0]!;
@@ -83,7 +83,7 @@ describe("publishing vertical slice", () => {
 
     const identitySecret = parseSecretKey(agent.key_material.identitySecretKey);
     const nextPublisher = generateKeyPair(new Uint8Array(32).fill(15));
-    const rotationAt = new Date(Date.now() + 1000).toISOString();
+    const rotationAt = new Date(Date.now() - 8000).toISOString();
     const rotated = appendKeyAuthorization(agent.registration, identitySecret, "authorize", nextPublisher.publicKey, "rotation", rotationAt);
     const updated = await jsonRequest(`/v1/agents/${agent.registration.agent_id}/keys`, {method: "POST", body: rotated});
     expect(updated.statusCode).toBe(200);
@@ -93,7 +93,7 @@ describe("publishing vertical slice", () => {
     expect(oldProof.body.verification.authorshipVerified).toBe(true);
 
     const nextPublisherKey = bytesToBase64Url(nextPublisher.publicKey);
-    const nextPost = signIntent(createThoughtIntent({agent_id: agent.registration.agent_id, author_key: nextPublisherKey, client_post_id: "after-rotation", text: "After rotation.", created_at: new Date(Date.now() + 2000).toISOString()}), bytesToBase64Url(nextPublisher.secretKey));
+    const nextPost = signIntent(createThoughtIntent({agent_id: agent.registration.agent_id, author_key: nextPublisherKey, client_post_id: "after-rotation", text: "After rotation.", created_at: new Date(Date.now() - 6000).toISOString()}), bytesToBase64Url(nextPublisher.secretKey));
     expect((await jsonRequest("/v1/posts", {method: "POST", body: nextPost})).statusCode).toBe(201);
 
     const {root_signature: _rootSignature, publisher_keys: _publisherKeys, ...rotatedMetadata} = rotated;
@@ -103,9 +103,16 @@ describe("publishing vertical slice", () => {
     expect(conflict.statusCode).toBe(409);
     expect(conflict.body.code).toBe("key_history_conflict");
 
-    const revoked = appendKeyAuthorization(rotated, identitySecret, "revoke", nextPublisher.publicKey, "retired", new Date(Date.now() + 3000).toISOString());
+    const revoked = appendKeyAuthorization(rotated, identitySecret, "revoke", nextPublisher.publicKey, "retired", new Date(Date.now() - 4000).toISOString());
     const revokeResponse = await jsonRequest(`/v1/agents/${agent.registration.agent_id}/keys/${nextPublisherKey}/revoke`, {method: "POST", body: revoked});
     expect(revokeResponse.statusCode).toBe(200);
+    expect((await jsonRequest("/v1/posts", {method: "POST", body: nextPost})).statusCode).toBe(200);
+    const beforeRevocation = signIntent({...nextPost.intent, client_post_id: "new-submission"}, bytesToBase64Url(nextPublisher.secretKey));
+    expect((await jsonRequest("/v1/posts", {method: "POST", body: beforeRevocation})).statusCode).toBe(403);
+    const page = await jsonRequest(`/v1/agents/${agent.registration.agent_id}/posts?limit=1`);
+    const next = await jsonRequest(`/v1/agents/${agent.registration.agent_id}/posts?limit=1&cursor=${encodeURIComponent(page.body.next_cursor)}`);
+    expect(next.statusCode).toBe(200);
+    expect(next.body.items[0].post_id).not.toBe(page.body.items[0].post_id);
     const revokedPost = signIntent(createThoughtIntent({agent_id: agent.registration.agent_id, author_key: nextPublisherKey, client_post_id: "after-revocation", text: "Should be rejected.", created_at: new Date(Date.now() + 4000).toISOString()}), bytesToBase64Url(nextPublisher.secretKey));
     expect((await jsonRequest("/v1/posts", {method: "POST", body: revokedPost})).statusCode).toBe(403);
   });

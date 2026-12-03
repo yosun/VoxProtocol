@@ -1,6 +1,7 @@
 import {execFileSync} from "node:child_process";
 import {randomBytes} from "node:crypto";
 import {readFileSync} from "node:fs";
+import {fileURLToPath} from "node:url";
 import {generateKeyPair, secretKeyBase64} from "@vox/protocol";
 
 const settings = JSON.parse(readFileSync(new URL("../deployments/realize-staging.json", import.meta.url), "utf8"));
@@ -34,7 +35,7 @@ const accounts = json(["iam", "service-accounts", "list"]);
 if (!accounts.some((account: {email: string}) => account.email === serviceAccount)) gcloud(["iam", "service-accounts", "create", serviceAccountName, "--display-name=VOX Realize staging only"]);
 const databases = json(["firestore", "databases", "list"]);
 if (!databases.some((database: {name: string}) => database.name.endsWith(`/${settings.firestoreDatabase}`))) gcloud(["firestore", "databases", "create", `--database=${settings.firestoreDatabase}`, `--location=${settings.region}`, "--type=firestore-native", "--delete-protection"]);
-gcloud(["projects", "add-iam-policy-binding", settings.projectId, `--member=serviceAccount:${serviceAccount}`, "--role=roles/datastore.user", "--condition=None"]);
+execFileSync(process.execPath, [fileURLToPath(new URL("./restrict-realize-staging-database.mjs", import.meta.url))], {stdio: "inherit"});
 const buckets = json(["storage", "buckets", "list"]);
 if (!buckets.some((bucket: {name: string}) => bucket.name === settings.avatarBucket)) gcloud(["storage", "buckets", "create", `gs://${settings.avatarBucket}`, `--location=${settings.region}`, "--uniform-bucket-level-access", "--public-access-prevention"]);
 gcloud(["storage", "buckets", "add-iam-policy-binding", `gs://${settings.avatarBucket}`, `--member=serviceAccount:${serviceAccount}`, "--role=roles/storage.objectUser"]);

@@ -188,6 +188,42 @@ describe("VOX Realize rights registry", () => {
     expect(audit.body.events.some((entry: any) => entry.kind === "revenue_recorded")).toBe(true);
   });
 
+  it("requires a proposer signature, recovers an unsigned pending amendment and retains simultaneous acceptances", async () => {
+    class LegacyStore extends MemoryStore {
+      installUnsigned(record: NonNullable<Awaited<ReturnType<MemoryStore["getRightsAgreement"]>>>) {
+        this.rightsAgreements.set(`${record.agreement.agreement_id}\u0000${record.agreement.version}`, record);
+      }
+    }
+    const store = new LegacyStore();
+    app = await buildApp({store});
+    const people = await registerPeople();
+    const terms = agreementFor(people, "rights:amendment", "artifact:amendment");
+    await proposeAndAccept(terms, people.signers);
+    const revised = RevenueRightsAgreementV1Schema.parse({...terms, version: 2});
+    const path = `/v1/rights/agreements/${encodeURIComponent(terms.agreement_id)}/versions`;
+    const send = (body: unknown) => request(path, {method: "POST", body});
+    expect((await send(revised)).statusCode).toBe(403);
+
+    const active = (await store.getRightsAgreement(terms.agreement_id, 1))!;
+    const abandoned = {...revised, attribution: []};
+    store.installUnsigned({...active, agreement: abandoned, terms_hash: computeRevenueRightsAgreementHash(abandoned), status: "proposed", audit_history: []});
+    const termsHash = computeRevenueRightsAgreementHash(revised);
+    const signatures = people.signers.map((signer) => {
+      const unsigned = {party_id: signer.party_id, key_id: "root", public_key: signer.public_key, terms_hash: termsHash, accepted_at: new Date().toISOString()};
+      return {...unsigned, signature: signRightsAgreementAcceptance(revised.agreement_id, revised.version, unsigned, signer.secret_key)};
+    });
+    expect((await send({...revised, acceptances: [signatures[1]]})).statusCode).toBe(403);
+    const proposed = await send({...revised, acceptances: [signatures[0]]});
+    expect(proposed.statusCode).toBe(201);
+    expect(proposed.body.agreement.acceptances).toHaveLength(1);
+    const results = await Promise.all(signatures.slice(1).map((body) => request(`${path}/2/acceptances`, {method: "POST", body})));
+    expect(results.map((result) => result.statusCode)).toEqual([200, 200]);
+    const saved = await store.getRightsAgreement(terms.agreement_id, 2);
+    expect(saved?.status).toBe("active");
+    expect(saved?.agreement.acceptances.map((item) => item.party_id).sort()).toEqual(signatures.map((item) => item.party_id).sort());
+    expect((await store.getRightsAgreement(terms.agreement_id, 1))?.status).toBe("terminated");
+  });
+
   it("rejects competing agreements and revenue outside the accepted term or after termination", async () => {
     app = await buildApp({store: new MemoryStore(), instanceSecretKey: generateKeyPair(new Uint8Array(32).fill(51)).secretKey, internalToken: "rights-test-token"});
     const people = await registerPeople();

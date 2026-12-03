@@ -67,6 +67,11 @@
     "zod": "4.6.7"
   },
   "overrides": {
+    "ws@7": "7.5.14",
+    "ws@8": "8.23.0",
+    "@solana/rpc-subscriptions-channel-websocket": {
+      "ws": "8.23.0"
+    },
     "bigint-buffer": "npm:@exodus/bigint-buffer@1.1.5-exodus.1",
     "@solana/web3.js": {
       "jayson": "5.0.0"
