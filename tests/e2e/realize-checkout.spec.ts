@@ -385,12 +385,14 @@ test("browser-only checkout explains recovery before the quote and payment", asy
   await expect(price.getByRole("checkbox", {name: "I agree to the usage terms and this price."})).toBeVisible();
 });
 
-test("checkout distinguishes a matching account from a later separate account", async ({page}) => {
+test("an older guest order keeps its signer after creating a recoverable VOX account", async ({page}) => {
   await installMocks(page);
   await page.goto("/");
   await page.getByRole("button", {name: "Realize by post"}).click();
   let checkout = page.getByRole("dialog", {name: "Realize commission checkout"});
   await expect(checkout.getByRole("region", {name: "Describe your video"}).getByRole("note", {name: "Checkout access and recovery"})).toContainText("no VOX account is currently stored here");
+  await checkout.getByRole("button", {name: "Get my price"}).click();
+  await expect(checkout.getByRole("region", {name: "Your price and checkout"})).toBeVisible();
   await checkout.getByRole("button", {name: "Close realization"}).click();
   await page.evaluate(async () => {
     const modulePath = "/src/human-account.ts";
@@ -401,6 +403,24 @@ test("checkout distinguishes a matching account from a later separate account", 
   checkout = page.getByRole("dialog", {name: "Realize commission checkout"});
   await expect(checkout.getByRole("region", {name: "Describe your video"}).getByRole("note", {name: "Checkout access and recovery"})).toContainText("separate from your current VOX account");
   await expect(checkout.getByRole("region", {name: "Describe your video"}).getByRole("note", {name: "Checkout access and recovery"})).toContainText("Your current account’s recovery file will not restore it");
+});
+
+test("a new quote uses the recoverable account after starting as a guest", async ({page}) => {
+  await installMocks(page);
+  await page.goto("/");
+  await page.getByRole("button", {name: "Realize by post"}).click();
+  let checkout = page.getByRole("dialog", {name: "Realize commission checkout"});
+  await expect(checkout.getByRole("note", {name: "Checkout access and recovery"})).toContainText("no VOX account is currently stored here");
+  await checkout.getByRole("button", {name: "Close realization"}).click();
+  await page.evaluate(async () => {
+    const modulePath = "/src/human-account.ts";
+    const account = await import(modulePath);
+    await account.saveHumanAccountIdentity(await account.createHumanAccountIdentity({displayName: "Test account", username: "newaccount", description: "Test"}));
+  });
+  await page.getByRole("button", {name: "Realize by post"}).click();
+  checkout = page.getByRole("dialog", {name: "Realize commission checkout"});
+  await checkout.getByRole("button", {name: "Get my price"}).click();
+  await expect(checkout.getByRole("region", {name: "Your price and checkout"}).getByRole("note", {name: "Checkout access and recovery"})).toContainText("This checkout uses your VOX account identity");
 });
 
 test("an account created before checkout receives matching recovery guidance", async ({page}) => {

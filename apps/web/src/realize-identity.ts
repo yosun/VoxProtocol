@@ -47,13 +47,20 @@ export async function getStoredRealizeIdentity(): Promise<RealizeIdentity | unde
   return readIdentity();
 }
 
-async function writeIdentity(identity: RealizeIdentity): Promise<void> {
+async function saveGuestIdentity(identity: RealizeIdentity): Promise<RealizeIdentity> {
   const database = await openIdentityDatabase();
   try {
-    await new Promise<void>((resolve, reject) => {
+    return await new Promise<RealizeIdentity>((resolve, reject) => {
       const transaction = database.transaction(STORE_NAME, "readwrite");
-      transaction.objectStore(STORE_NAME).put(identity, IDENTITY_KEY);
-      transaction.oncomplete = () => resolve();
+      const store = transaction.objectStore(STORE_NAME);
+      const previous = store.get(IDENTITY_KEY);
+      let saved = identity;
+      previous.onsuccess = () => {
+        const existing = previous.result as RealizeIdentity | undefined;
+        if (existing) saved = existing;
+        else store.add(identity, IDENTITY_KEY);
+      };
+      transaction.oncomplete = () => resolve(saved);
       transaction.onerror = () => reject(transaction.error ?? new Error("Could not save the private checkout identity."));
       transaction.onabort = () => reject(transaction.error ?? new Error("Saving the private checkout identity was interrupted."));
     });
@@ -91,40 +98,36 @@ async function createIdentity(): Promise<RealizeIdentity> {
     privateKey,
     registration: {...registrationBase, root_signature: bytesToBase64Url(new Uint8Array(signature))}
   };
-  await writeIdentity(identity);
-  return identity;
+  return saveGuestIdentity(identity);
 }
 
-let identityPromise: Promise<RealizeIdentity> | undefined;
+let guestPromise: Promise<RealizeIdentity> | undefined;
 
-/**
- * Creates a pseudonymous VOX signer once and keeps its Ed25519 CryptoKey non-exportable
- * in origin-scoped IndexedDB. The key is independent of the Solana wallet and is never
- * included in quote, payment or provenance records.
- */
-export function getRealizeIdentity(): Promise<RealizeIdentity> {
-  identityPromise ??= (async () => {
-    try {
-      const stored = await readIdentity();
-      if (stored) {
-        await registerIdentity(stored);
-        return stored;
-      }
-      const account = await getHumanAccountIdentity();
-      if (account) {
-        await writeIdentity(account);
-        await registerIdentity(account);
-        return account;
-      }
-      const created = await createIdentity();
-      await registerIdentity(created);
-      return created;
-    } catch (error) {
-      identityPromise = undefined;
-      throw error;
-    }
-  })();
-  return identityPromise!;
+export async function getRealizeIdentity(): Promise<RealizeIdentity> {
+  const account = await getHumanAccountIdentity();
+  if (account) {
+    await registerIdentity(account);
+    return account;
+  }
+  guestPromise ??= (async () => {
+    const guest = await readIdentity() ?? await createIdentity();
+    await registerIdentity(guest);
+    return guest;
+  })().catch((error: unknown) => {
+    guestPromise = undefined;
+    throw error;
+  });
+  return guestPromise;
+}
+
+export async function getCheckoutRecoveryIdentity(humanId?: string): Promise<RealizeIdentity> {
+  const account = await getHumanAccountIdentity();
+  const stored = await readIdentity();
+  // Older orders lack a recorded principal and used the stored checkout key first.
+  const identity = humanId ? [account, stored].find((candidate) => candidate?.humanId === humanId) : stored ?? account;
+  if (!identity) throw new Error("Restore the VOX account that created this order or reopen it in its original browser.");
+  await registerIdentity(identity);
+  return identity;
 }
 
 export async function signRealizeRequest(identity: RealizeIdentity, method: "GET" | "POST", path: string, body?: unknown): Promise<RealizeRequestHeaders> {

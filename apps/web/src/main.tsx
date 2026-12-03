@@ -271,6 +271,12 @@ function PostContent({text, onVideoDetected}: {text: string; onVideoDetected?: (
 function VerificationDrawer({post, onClose}: {post: PostRecord; onClose: () => void}) {
   const [data, setData] = useState<ProofResponse | null>(null);
   const [error, setError] = useState("");
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const element = dialog.current;
+    element?.showModal();
+    return () => element?.close();
+  }, []);
   useEffect(() => { void api.proof(post.post_id).then(setData).catch((reason: Error) => setError(reason.message)); }, [post.post_id]);
   const solanaVerified = !!data && post.anchoring.status === "finalized" && data.bundle.anchor?.finalized === true && data.verification.chainCommitmentVerified && data.verification.chainFinalized;
   const checks = data ? [
@@ -278,14 +284,17 @@ function VerificationDrawer({post, onClose}: {post: PostRecord; onClose: () => v
     ["Record integrity", data.verification.recordIntegrityVerified],
     ["Journal signature", data.verification.journalVerified],
     ["Merkle inclusion", data.verification.merkleInclusionVerified],
-    ["Solana commitment", solanaVerified && data.verification.chainCommitmentVerified],
+    ["Solana commitment", data.verification.chainCommitmentVerified],
     ["Finalized transaction", solanaVerified && data.verification.chainFinalized]
   ] as const : [];
-  return <div className="drawer-backdrop" onClick={onClose}>
-    <aside className="drawer" onClick={(event) => event.stopPropagation()}>
+  return <dialog ref={dialog} className="drawer verification-drawer" aria-labelledby="verification-title" onCancel={onClose} onClick={(event) => {
+    if (event.target !== event.currentTarget) return;
+    const bounds = event.currentTarget.getBoundingClientRect();
+    if (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom) onClose();
+  }}>
       <button className="icon-button close" onClick={onClose} aria-label="Close verification">×</button>
       <p className="eyebrow">Independent evidence</p>
-      <h2>Proof of publication</h2>
+      <h2 id="verification-title">Proof of publication</h2>
       <p className="muted">This evidence proves a signed publication record. It does not prove that a fictional event happened.</p>
       {error && <div className="error-box">{error}</div>}
       {!data && !error && <div className="loading-line">Reconstructing cryptographic evidence…</div>}
@@ -294,12 +303,11 @@ function VerificationDrawer({post, onClose}: {post: PostRecord; onClose: () => v
         <div className="evidence-card"><span>Post hash</span><code>{post.post_hash}</code></div>
         {data.bundle.manifest && <>
           <div className="evidence-card"><span>On the record</span><strong>{formatEpoch(data.bundle.manifest.epoch)}</strong><span>Merkle root</span><code>{formatHex(data.bundle.manifest.root)}</code></div>
-          <div className="evidence-card"><span>Solana verification</span><strong>{solanaVerified ? "Verified on Solana" : data.bundle.anchor ? "Awaiting finality" : "Awaiting batch anchor"}</strong>{data.bundle.anchor && <a href={`https://explorer.solana.com/tx/${data.bundle.anchor.transaction_signature}?cluster=devnet`} target="_blank" rel="noreferrer">View proof ↗</a>}</div>
+          <div className="evidence-card"><span>Solana verification</span><strong>{solanaVerified ? "Verified on Solana" : data.bundle.anchor ? "Chain finality unverified" : "Awaiting batch anchor"}</strong>{data.bundle.anchor && <a href={`https://explorer.solana.com/tx/${encodeURIComponent(data.bundle.anchor.transaction_signature)}?cluster=devnet`} target="_blank" rel="noreferrer">View proof ↗</a>}</div>
         </>}
         <p className="tiny muted">{data.verification.recordValid ? data.verification.valid ? "The signed publication record is valid; chain evidence is finalized." : "The signed publication record is valid; chain finality is incomplete." : "The published record has one or more incomplete verification stages."}</p>
       </>}
-    </aside>
-  </div>;
+  </dialog>;
 }
 
 function RealizeDialog({post, posts, agents, initialBrief, onClose}: {post: PostRecord; posts: PostRecord[]; agents: Record<string, AgentRecord>; initialBrief?: {prompt: string; durationSeconds: number} | undefined; onClose: () => void}) {

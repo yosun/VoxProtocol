@@ -1,4 +1,5 @@
 import Fastify, { type FastifyInstance } from "fastify";
+import {isIP} from "node:net";
 import cors from "@fastify/cors";
 import {z} from "zod";
 import {
@@ -1606,18 +1607,31 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     rateMutex: new AsyncMutex()
   };
 
-  const app = Fastify({logger: process.env.NODE_ENV === "production" ? {level: process.env.LOG_LEVEL ?? "info"} : false, bodyLimit: 256 * 1024});
+  const app = Fastify({
+    logger: process.env.NODE_ENV === "production" ? {level: process.env.LOG_LEVEL ?? "info"} : false,
+    bodyLimit: 256 * 1024,
+    // Cloud Run controls the nearest hop. Earlier forwarded entries cannot be trusted.
+    trustProxy: process.env.K_SERVICE ? 1 : false
+  });
   for (const contentType of ["application/octet-stream", "image/jpeg", "image/png", "image/webp", "image/gif", "image/heic", "image/heif", "audio/mpeg", "audio/mp4", "audio/webm", "audio/ogg", "video/mp4", "video/webm", "video/quicktime"]) {
     app.addContentTypeParser(contentType, {parseAs: "buffer"}, (_request, body, done) => done(null, body));
   }
   await app.register(cors, {origin: corsOrigins(options.corsOrigin ?? process.env.VOX_CORS_ORIGIN)});
 
   const requestCounts = new Map<string, {started: number; count: number}>();
+  let nextRateLimitCleanup = 0;
   app.addHook("onRequest", async (request, reply) => {
     reply.header("x-request-id", request.id);
     const now = Date.now();
-    const current = requestCounts.get(request.ip);
-    if (!current || now - current.started >= 60_000) requestCounts.set(request.ip, {started: now, count: 1});
+    if (now >= nextRateLimitCleanup) {
+      for (const [address, window] of requestCounts) {
+        if (now - window.started >= 60_000) requestCounts.delete(address);
+      }
+      nextRateLimitCleanup = now + 60_000;
+    }
+    const address = isIP(request.ip) ? request.ip : request.socket.remoteAddress ?? "unknown";
+    const current = requestCounts.get(address);
+    if (!current || now - current.started >= 60_000) requestCounts.set(address, {started: now, count: 1});
     else {
       current.count += 1;
       if (current.count > 600) throw new HttpError(429, "request_rate_limited", "request rate limit exceeded");

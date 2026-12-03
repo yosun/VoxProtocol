@@ -233,4 +233,13 @@ describe("public HTTP pages", () => {
     expect(post.status).toBe(404);
     expect(post.text).toContain("Post not found");
   });
+
+  it("sets browser security policies on public HTML", async () => {
+    const response = await fetch(`${baseUrl}/onboarding`);
+    expect(response.headers.get("content-security-policy")).toContain("script-src 'self'");
+    expect(response.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+    expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(response.headers.get("referrer-policy")).toBe("strict-origin-when-cross-origin");
+    await response.text();
+  });
 });
