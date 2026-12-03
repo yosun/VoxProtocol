@@ -147,6 +147,18 @@ describe("read-only Mainnet acceptance evidence", () => {
     expect((await verifyRealizeMainnetEvidence(fixture.documents, fixture.trust, fixture.readers)).status).toBe("incomplete");
   });
 
+  it.each([false, true])("verifies allocated held payout IDs independently, including external payouts: %s", async (externalOwner) => {
+    const fixture = evidenceFixture(externalOwner);
+    const record = fixture.documents.record!;
+    const quote = RealizeQuoteV1Schema.parse(fixture.documents.quote);
+    record.settlement_status = "allocated";
+    record.held_payout_ids = quote.payout_recipients.filter((payout) => payout.destination === `solana:mainnet-beta:${PRODUCTION_REALIZE_TREASURY}`).map((payout) => payout.payout_id);
+    fixture.documents.character_account_transaction = projectCharacterAccountTransaction(record, quote, PRODUCTION_REALIZE_TREASURY);
+    expect((await verifyRealizeMainnetEvidence(fixture.documents, fixture.trust, fixture.readers)).status).toBe("evidence-complete");
+    record.held_payout_ids = [];
+    expect((await verifyRealizeMainnetEvidence(fixture.documents, fixture.trust, fixture.readers)).status).toBe("incomplete");
+  });
+
   it("requires all external payouts and the paid owner account before accepting fully settled delivery", async () => {
     const fixture = evidenceFixture(true, true);
     expect(await verifyRealizeMainnetEvidence(fixture.documents, fixture.trust, fixture.readers)).toMatchObject({status: "evidence-complete", held_amount_usdc_atomic: "0", external_payout_amount_usdc_atomic: "1000000"});

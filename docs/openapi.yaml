@@ -1910,7 +1910,8 @@ paths:
                           $ref: '../packages/protocol/schemas/realize-v1.schema.json#/$defs/FulfillmentResult'
                         settlement_status:
                           type: string
-                          enum: [not_started, pending, partial, settled, failed]
+                          enum: [not_started, pending, partial, allocated, settled, failed]
+                          description: allocated means delivery is complete and all quote allocations are either finalized external payouts or treasury-held liabilities; it does not mean all recipients were paid.
         '401':
           $ref: '#/components/responses/Unauthorized'
     post:
@@ -2148,7 +2149,7 @@ paths:
         details: Includes private fulfillment artifact references only for the commission's authenticated commissioner.
       responses:
         '200':
-          description: Private commission lifecycle and verified fulfillment result
+          description: Private commission lifecycle and verified fulfillment result. Settlement status allocated identifies complete quote allocation with one or more treasury-held liabilities, not completed external payouts.
           content:
             application/json:
               schema:
