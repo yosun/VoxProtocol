@@ -4,6 +4,16 @@ Verified 2026-10-12. This file contains public resource metadata only.
 The current production state is summarized first; later dated sections retain
 historical snapshots and may describe superseded deployment states.
 
+## Staging database isolation (2026-12-02)
+
+The `vox-realize-stage` Cloud Run identity in `crueltycam` has a conditional
+`roles/datastore.user` grant limited to the `vox-realize-staging` database.
+The migration installed and verified that grant before removing the previous
+unconditional grant. The staging health and Bob capabilities endpoints returned
+HTTP 200 after the change. Provisioning checks the same binding on every
+staging deploy. To verify or reconcile just this binding, run
+`node scripts/restrict-realize-staging-database.mjs`.
+
 ## Read-only completion preflight (2026-11-07)
 
 - Production `vox-api-00133-kej` receives 100% traffic. Mainnet Realize and

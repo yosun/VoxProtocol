@@ -34,11 +34,9 @@ async function checkCheckoutRpc(origin) {
   process.stdout.write("Checkout RPC: healthy (read-only Mainnet genesis probe)\n");
 }
 
-if (candidateApi) {
-  await checkHealth(`${candidateApi}/v1/health`, "Cloud Run candidate");
-  await checkCheckoutRpc(candidateApi);
-} else await checkCheckoutRpc(publicOrigin);
-await checkHealth(`${publicOrigin}/v1/health`, "vox.gold production API");
+const apiOrigin = candidateApi || publicOrigin;
+await checkHealth(`${apiOrigin}/v1/health`, candidateApi ? "Cloud Run candidate" : "vox.gold production API");
+await checkCheckoutRpc(apiOrigin);
 
 if (apiOnly) process.exit(0);
 
