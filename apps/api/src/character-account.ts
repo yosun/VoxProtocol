@@ -8,7 +8,7 @@ export interface CharacterAccountPayout {
   amount_usdc_atomic: string;
   destination?: string;
   custody: "platform_treasury" | "external_wallet" | "unknown";
-  status: "pending" | "settled" | "failed";
+  status: "pending" | "held" | "settled" | "failed";
 }
 
 export interface CharacterAccountTransaction {
@@ -117,15 +117,23 @@ export function projectCharacterAccountTransaction(
   const allPayoutsSettled = response?.status === "settled" && response.settled_amount_usdc_atomic === quote.total_amount_usdc_atomic && response.failed_payout_ids.length === 0;
   const settledIds = new Set(allPayoutsSettled ? quote.payout_recipients.map((payout) => payout.payout_id) : response?.settled_payout_ids ?? []);
   const failedIds = new Set(response?.failed_payout_ids ?? []);
+  // A delivered order can acknowledge a treasury liability without an external transfer.
+  const treasuryPayouts = quote.payout_recipients.filter((payout) => heldAtPlatformTreasury(payout.destination, quote.network_id!, treasuryOwner));
+  const acknowledgedHeld = record.resolution_outcome === "fulfilled" && record.commission.state === "COMPLETED" &&
+    record.commission.payment_state === "captured" && Boolean(record.funding_signature && record.funding_verified_at) &&
+    record.settlement_instruction?.settlement_id === response?.settlement_id && !!response?.settlement_id &&
+    response.held_amount_usdc_atomic === sum(treasuryPayouts.map((payout) => payout.amount_usdc_atomic)).toString() &&
+    treasuryPayouts.every((payout) => !settledIds.has(payout.payout_id) && !failedIds.has(payout.payout_id));
+  const heldIds = new Set(acknowledgedHeld ? treasuryPayouts.map((payout) => payout.payout_id) : []);
   const ownerRows: CharacterAccountPayout[] = owners.map((payout) => ({
     payout_id: payout.payout_id,
     recipient_id: payout.recipient_id,
     amount_usdc_atomic: payout.amount_usdc_atomic,
     ...(payout.destination ? {destination: payout.destination} : {}),
     custody: !payout.destination ? "unknown" : heldAtPlatformTreasury(payout.destination, quote.network_id!, treasuryOwner) ? "platform_treasury" : "external_wallet",
-    status: settledIds.has(payout.payout_id) ? "settled" : failedIds.has(payout.payout_id) ? "failed" : "pending"
+    status: heldIds.has(payout.payout_id) ? "held" : settledIds.has(payout.payout_id) ? "settled" : failedIds.has(payout.payout_id) ? "failed" : "pending"
   }));
-  const available = sum(ownerRows.filter((payout) => payout.custody === "platform_treasury" && payout.status === "settled").map((payout) => payout.amount_usdc_atomic));
+  const available = sum(ownerRows.filter((payout) => payout.custody === "platform_treasury" && (payout.status === "held" || payout.status === "settled")).map((payout) => payout.amount_usdc_atomic));
   const paid = sum(ownerRows.filter((payout) => payout.custody === "external_wallet" && payout.status === "settled").map((payout) => payout.amount_usdc_atomic));
   const unclassified = sum(ownerRows.filter((payout) => payout.custody === "unknown" && payout.status === "settled").map((payout) => payout.amount_usdc_atomic));
   const refunded = record.commission.state === "REFUNDED" || record.resolution_outcome === "refunded" ? total : 0n;

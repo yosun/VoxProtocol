@@ -495,6 +495,18 @@ describe("Mainnet Realize settlement adapter", () => {
     await app.close();
   });
 
+  it("returns an original verified payment when the new checkout ceiling has since been lowered", async () => {
+    const chain = new FakeSettlementChain();
+    const processor = new RealizeSettlementProcessor(new MemorySettlementLedger(), chain, 999_999n);
+    const request = refundRequest();
+    chain.verifyResult = false;
+    await expect(processor.requestRefund(request, request.idempotency_key)).rejects.toMatchObject({code: "funding_unverified"});
+    expect(chain.prepareBatch).not.toHaveBeenCalled();
+    chain.verifyResult = true;
+    await expect(processor.requestRefund(request, request.idempotency_key)).resolves.toMatchObject({status: "refunded"});
+    expect(chain.prepareBatch).toHaveBeenCalledWith(expect.objectContaining({verifiedRefund: true, transfers: [expect.objectContaining({destination: "solana:mainnet-beta:" + request.payer_wallet, amount_usdc_atomic: request.amount_usdc_atomic})]}));
+  });
+
   it("fails closed on a quote over the configured payment cap", async () => {
     const chain = new FakeSettlementChain();
     const processor = new RealizeSettlementProcessor(new MemorySettlementLedger(), chain, 999_999n);

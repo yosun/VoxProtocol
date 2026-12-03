@@ -6,7 +6,7 @@ import {getAssociatedTokenAddressSync} from "@solana/spl-token";
 import {MEMO_PROGRAM_ID, TOKEN_PROGRAM_ID, verifyFinalizedUsdcTransfer} from "@vox/solana";
 import {MAINNET_USDC_MINT} from "@vox/realize-solana";
 import {
-  canonicalize, bytesToHex, domainHash, generateKeyPair, publicKeyBase64, signProvenanceRecord, utf8,
+  canonicalize, bytesToHex, domainHash, generateKeyPair, publicKeyBase64, RealizeQuoteV1Schema, signProvenanceRecord, utf8,
   type ProvenanceRecordV1
 } from "@vox/protocol";
 import {
@@ -124,6 +124,14 @@ describe("read-only Mainnet acceptance evidence", () => {
     const fixture = evidenceFixture();
     const report = await verifyRealizeMainnetEvidence(fixture.documents, fixture.trust, fixture.readers);
     expect(report).toMatchObject({status: "evidence-complete", held_amount_usdc_atomic: "1000000", external_payout_amount_usdc_atomic: "0"});
+    expect(fixture.documents.character_account_transaction).toMatchObject({
+      status: "available", available_usdc_atomic: "700000", pending_usdc_atomic: "0", paid_usdc_atomic: "0",
+      owner_payouts: [expect.objectContaining({custody: "platform_treasury", status: "held"})]
+    });
+    const record = fixture.documents.record!;
+    const quote = RealizeQuoteV1Schema.parse(fixture.documents.quote);
+    const mismatched = {...record, settlement_response: {...record.settlement_response!, held_amount_usdc_atomic: "999999"}};
+    expect(projectCharacterAccountTransaction(mismatched, quote, PRODUCTION_REALIZE_TREASURY)).toMatchObject({available_usdc_atomic: "0", pending_usdc_atomic: "700000"});
     expect(report.checks).toHaveLength(5);
     expect(report.checks.every((check) => check.status === "verified")).toBe(true);
     expect(fixture.readers.verifyPayout).not.toHaveBeenCalled();

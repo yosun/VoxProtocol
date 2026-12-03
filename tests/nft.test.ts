@@ -93,6 +93,32 @@ function headers(human: ReturnType<typeof createHuman>, path: string, body: unkn
 }
 
 describe("cross-chain NFT entitlements", () => {
+  it("reserves one signer nonce across two mints even when the RPC has not admitted the first", async () => {
+    const store = new MemoryStore();
+    const chain = adapter("monad:testnet");
+    const signer = evmWallet(15).address;
+    let nonce = "0";
+    vi.spyOn(chain, "prepare").mockImplementation(async ({mint}) => ({transaction_id: mint.mint_id + nonce, signed_transaction: mint.mint_id + "-bytes-" + nonce, signer_address: signer, nonce}));
+    const submit = vi.spyOn(chain, "submit").mockImplementation(async (mint) => ({state: "submitted", transaction_id: mint.transaction_id}));
+    const service = new NftMintService({publicBaseUrl: "https://vox.example.test", adapters: [chain]});
+    const spec = {...input(), owner_wallets: {monad: evmWallet(16).address}};
+    const media = await service.ensureMedia(store, spec);
+    const other = await service.ensureMedia(store, {...spec, source_id: spec.source_id + "-other"});
+    const [first] = await store.listNftMintsForMedia(media.media_id);
+    const [second] = await store.listNftMintsForMedia(other.media_id);
+    await service.processMint(store, first!.mint_id, "first");
+    await service.processMint(store, second!.mint_id, "second");
+    expect(submit).toHaveBeenCalledTimes(1);
+    const deferred = (await store.getNftMint(second!.mint_id))!;
+    expect(deferred).toMatchObject({state: "retryable_failure", last_error: expect.stringContaining("nonce is already reserved")});
+    expect(deferred.transaction_id).toBeUndefined();
+    nonce = "1";
+    await store.updateNftMint({...deferred, next_attempt_at: "1970-01-01T00:00:00.000Z"}, deferred.updated_at);
+    await service.processMint(store, second!.mint_id, "second");
+    expect(await store.getNftMint(second!.mint_id)).toMatchObject({state: "submitted", nonce: "1"});
+    expect(submit).toHaveBeenCalledTimes(2);
+  });
+
   it("recovers an expired signing lease before any transaction was submitted", async () => {
     const store = new MemoryStore();
     const chain = adapter("solana:devnet");
@@ -133,6 +159,20 @@ describe("cross-chain NFT entitlements", () => {
     expect(await chain.reconcile(mint)).toMatchObject({state: "submitted", transaction_id: tx});
     latest = "0x6f";
     expect(await chain.reconcile(mint)).toMatchObject({state: "retryable_failure", transaction_id: tx});
+  });
+
+  it("preserves the stored hash for review when a finalized nonce has no corresponding mint receipt", async () => {
+    const calls: string[] = [];
+    const fetcher: typeof fetch = async (_url, init) => {
+      const {method} = JSON.parse(init!.body as string);
+      calls.push(method);
+      return new Response(JSON.stringify({result: method === "eth_getTransactionReceipt" ? null : "0x2"}));
+    };
+    const contract = "0x" + "2".repeat(40);
+    const chain = new EvmNftAdapter({chain: "monad:testnet", rpcUrl: "https://rpc.example.test", chainId: 10143, contractAddress: contract, privateKey: new Uint8Array(32).fill(15), explorerBaseUrl: "https://explorer.example.test", fetcher});
+    const mint = {chain: "monad:testnet", asset_address: contract, signer_address: evmWallet(15).address, transaction_id: "0x" + "a".repeat(64), nonce: "1"} as NftMintRecord;
+    await expect(chain.reconcile(mint)).resolves.toMatchObject({state: "manual_review", transaction_id: mint.transaction_id});
+    expect(calls).toEqual(["eth_getTransactionReceipt", "eth_getTransactionCount", "eth_getTransactionReceipt"]);
   });
 
   it.each(["signed", "submitted"] as const)("holds a %s transaction for the preceding collection during contract rotation", async (state) => {

@@ -142,8 +142,8 @@ export class MainnetSplUsdcRealizePaymentRail implements RealizePaymentRail<Main
 
   async verifyFunding(funding: MainnetSplUsdcFundingAuthorization, transactionSignature: string, payerWallet: string): Promise<RealizePaymentVerification> {
     const paymentIntentId = `vox:payment-intent:${createHash("sha256").update(`${funding.commission_id}\u0000${funding.accepted_quote_hash}`).digest("hex")}`;
-    if (funding.mode !== "direct" || funding.custody_model !== "backend_managed" || funding.network_id !== this.networkId || funding.usdc_mint !== this.usdcMint || funding.destination_token_account !== this.treasuryTokenAccount || funding.destination_owner !== this.treasuryOwner || funding.payer_wallet !== payerWallet || funding.payment_reference !== paymentReference(paymentIntentId, funding.accepted_quote_hash) || !/^[1-9][0-9]{0,19}$/.test(funding.amount_usdc_atomic) || BigInt(funding.amount_usdc_atomic) < this.minPaymentAtomic || BigInt(funding.amount_usdc_atomic) > this.maxPaymentAtomic) {
-      return {finalized: true, matched: false, reason: "Payment authorization does not match the configured Mainnet treasury and USDC policy."};
+    if (funding.mode !== "direct" || funding.custody_model !== "backend_managed" || funding.network_id !== this.networkId || funding.usdc_mint !== this.usdcMint || funding.destination_token_account !== this.treasuryTokenAccount || funding.destination_owner !== this.treasuryOwner || funding.payer_wallet !== payerWallet || funding.payment_reference !== paymentReference(paymentIntentId, funding.accepted_quote_hash) || !/^[1-9][0-9]{0,19}$/.test(funding.amount_usdc_atomic) || BigInt(funding.amount_usdc_atomic) > 10_000_000_000n) {
+      throw new Error("Stored payment authorization does not match the Mainnet treasury and USDC policy");
     }
     if (!isSolanaTransactionSignature(transactionSignature)) return {finalized: true, matched: false, reason: "Payment transaction signature is invalid."};
     await this.assertMainnet();

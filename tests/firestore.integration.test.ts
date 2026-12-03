@@ -194,6 +194,24 @@ firestoreDescribe("Firestore emulator transactional integration", () => {
     await second.releaseNftChain("monad:testnet", "nft-worker-c");
   });
 
+  it("commits only one set of signed bytes for a signer nonce across mint records", async () => {
+    const stores = [newStore(), newStore()];
+    const timestamp = now();
+    const signer = "0x" + createHash("sha256").update(randomUUID()).digest("hex").slice(0, 40);
+    const mints = await Promise.all(stores.map((store, index) => store.createNftMint({
+      mint_id: "nonce-race:" + randomUUID(), media_id: "media:" + index, owner_id: "human:" + index,
+      chain: "monad:testnet", state: "queued", metadata_uri: "https://example.test/metadata",
+      metadata_hash: "a".repeat(64), attempts: 0, created_at: timestamp, updated_at: timestamp
+    })));
+    const results = await Promise.allSettled(mints.map((mint, i) => stores[i]!.updateNftMint({
+      ...mint, state: "signed", nonce: "0", signer_address: signer,
+      signed_transaction: "mock-bytes-" + i, transaction_id: "mock-hash-" + i
+    }, mint.updated_at)));
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    const loser = results.findIndex((result) => result.status === "rejected");
+    expect(await stores[loser]!.getNftMint(mints[loser]!.mint_id)).toMatchObject({state: "queued"});
+  });
+
   it("keeps NFT wallet bindings and finalized states immutable even within the same millisecond", async () => {
     const first = newStore();
     const second = newStore();

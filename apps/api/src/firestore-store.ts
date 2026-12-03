@@ -1,3 +1,4 @@
+import {conflictsWithMintNonce, reservesMintNonce} from "./nft-nonce.js";
 import {FieldValue, Firestore} from "@google-cloud/firestore";
 import {canTransitionRealizeCommission, canonicalBytes, journalEnvelopeHashHex, journalSigningPayload, signBytes, type AgentProfileUpdateV1, type AgentRegistrationV1, type AnchorObligation, type HumanRegistrationV1, type JournalEnvelopeUnsignedV1} from "@vox/protocol";
 import {createHash, randomUUID} from "node:crypto";
@@ -1266,7 +1267,7 @@ export class FirestoreStore implements VoxStore {
   async getRealizeCharacterAccount(creatorId: string, treasuryOwner?: string): Promise<{balances: CharacterAccountBalance[]; transactions: CharacterAccountTransaction[]}> {
     const accountRef = this.realizeCharacterAccounts.doc(Buffer.from(creatorId).toString("base64url"));
     const accountSnapshot = await accountRef.get();
-    if (accountSnapshot.get("backfill_complete") !== true) {
+    if (accountSnapshot.get("backfill_projection_version") !== 2) {
       const records = await this.listRealizeCommissionsForCreator(creatorId);
       for (const record of records) {
         if (!record.commission.quote_id) continue;
@@ -1277,7 +1278,7 @@ export class FirestoreStore implements VoxStore {
           await this.updateRealizeCommission(latest, latest.updated_at);
         }
       }
-      await accountRef.set({character_id: creatorId, ledger_version: 1, backfill_complete: true, updated_at: new Date().toISOString()}, {merge: true});
+      await accountRef.set({character_id: creatorId, ledger_version: 1, backfill_complete: true, backfill_projection_version: 2, updated_at: new Date().toISOString()}, {merge: true});
     }
     const [account, entries] = await Promise.all([
       accountRef.get(),
@@ -1416,6 +1417,16 @@ export class FirestoreStore implements VoxStore {
       if (current.media_id !== record.media_id || current.chain !== record.chain || current.owner_id !== record.owner_id || current.metadata_uri !== record.metadata_uri || current.metadata_hash !== record.metadata_hash) throw new Error("immutable NFT mint terms changed");
       if (current.owner_wallet && current.owner_wallet.toLowerCase() !== record.owner_wallet?.toLowerCase()) throw new Error("NFT owner wallet binding is immutable");
       if (current.state === "finalized" && record.state !== "finalized") throw new Error("finalized NFT state is immutable");
+      if (reservesMintNonce(current, record)) {
+        const reservation = this.db.collection("vox_nft_chain_leases").doc(nftDocId(record.chain))
+          .collection("nonces").doc(nftDocId(record.signer_address + ":" + record.nonce));
+        const prior = await transaction.get(reservation);
+        const matching = await transaction.get(this.nftMints.where("nonce", "==", record.nonce));
+        if (prior.exists || matching.docs.some((doc) => conflictsWithMintNonce(doc.data() as NftMintRecord, record))) {
+          throw new Error("NFT signer nonce is already reserved by a durable transaction");
+        }
+        transaction.create(reservation, {mint_id: record.mint_id, transaction_id: record.transaction_id, signer_address: record.signer_address, nonce: record.nonce});
+      }
       transaction.set(ref, record);
       return record;
     });

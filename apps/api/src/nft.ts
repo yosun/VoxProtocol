@@ -61,6 +61,7 @@ export interface NftPreparedTransaction {
   asset_address?: string;
   explorer_url?: string;
   nonce?: string;
+  signer_address?: string;
   blockhash?: string;
   last_valid_block_height?: number;
 }
@@ -417,7 +418,7 @@ export class NftMintService {
                 continue;
               }
               const prepared = await adapter.prepare({media, mint: claimed});
-              const signed = {...claimed, state: "signed" as const, transaction_id: prepared.transaction_id, ...(prepared.token_id ? {token_id: prepared.token_id} : {}), ...(prepared.asset_address ? {asset_address: prepared.asset_address} : {}), ...(prepared.explorer_url ? {explorer_url: prepared.explorer_url} : {}), signed_transaction: prepared.signed_transaction, ...(prepared.nonce ? {nonce: prepared.nonce} : {}), ...(prepared.blockhash ? {blockhash: prepared.blockhash} : {}), ...(prepared.last_valid_block_height === undefined ? {} : {last_valid_block_height: prepared.last_valid_block_height}), updated_at: new Date().toISOString()};
+              const signed = {...claimed, state: "signed" as const, transaction_id: prepared.transaction_id, ...(prepared.token_id ? {token_id: prepared.token_id} : {}), ...(prepared.asset_address ? {asset_address: prepared.asset_address} : {}), ...(prepared.explorer_url ? {explorer_url: prepared.explorer_url} : {}), signed_transaction: prepared.signed_transaction, ...(prepared.nonce ? {nonce: prepared.nonce} : {}), ...(prepared.signer_address ? {signer_address: prepared.signer_address} : {}), ...(prepared.blockhash ? {blockhash: prepared.blockhash} : {}), ...(prepared.last_valid_block_height === undefined ? {} : {last_valid_block_height: prepared.last_valid_block_height}), updated_at: new Date().toISOString()};
               const stored = await store.updateNftMint(signed, claimed.updated_at);
               observation = await adapter.submit(stored);
               currentForObservation = stored;
@@ -766,7 +767,7 @@ export class EvmNftAdapter implements NftChainAdapter {
     ]);
     const raw = Uint8Array.from([2, ...signed]);
     const transactionId = `0x${bytesToHex(keccak_256(raw))}`;
-    return {transaction_id: transactionId, signed_transaction: `0x${bytesToHex(raw)}`, asset_address: this.contractAddress, explorer_url: `${this.explorerBaseUrl}/tx/${transactionId}`, nonce: nonce.toString()};
+    return {transaction_id: transactionId, signed_transaction: `0x${bytesToHex(raw)}`, asset_address: this.contractAddress, explorer_url: `${this.explorerBaseUrl}/tx/${transactionId}`, nonce: nonce.toString(), signer_address: this.signerAddress};
   }
 
   async submit(mint: NftMintRecord): Promise<NftChainObservation> {
@@ -793,7 +794,15 @@ export class EvmNftAdapter implements NftChainAdapter {
     if (mint.chain !== this.chain || !mint.asset_address || !EVM_ADDRESS_PATTERN.test(mint.asset_address) || mint.asset_address.toLowerCase() !== this.contractAddress) {
       return {state: "manual_review", error: "EVM NFT transaction is not bound to the configured collection and chain", transaction_id: mint.transaction_id, ...(mint.explorer_url ? {explorer_url: mint.explorer_url} : {})};
     }
-    const receipt = await this.rpc("eth_getTransactionReceipt", [mint.transaction_id]);
+    let receipt = await this.rpc("eth_getTransactionReceipt", [mint.transaction_id]);
+    if (receipt === null && mint.signer_address && mint.nonce !== undefined) {
+      const count = await this.rpc("eth_getTransactionCount", [mint.signer_address, "finalized"]).catch(() => undefined);
+      if (count !== undefined && parseRpcQuantity(count, "finalized nonce") > BigInt(mint.nonce)) {
+        // A lagging receipt lookup can catch up between the two chain reads.
+        receipt = await this.rpc("eth_getTransactionReceipt", [mint.transaction_id]);
+        if (receipt === null) return {state: "manual_review", error: "Finalized signer nonce was consumed without a receipt for the stored NFT transaction", transaction_id: mint.transaction_id};
+      }
+    }
     if (receipt === null) return {state: "submitted", transaction_id: mint.transaction_id, ...(mint.explorer_url ? {explorer_url: mint.explorer_url} : {})};
     if (!receipt || typeof receipt !== "object") return {state: "manual_review", error: "EVM NFT receipt response is invalid", transaction_id: mint.transaction_id, ...(mint.explorer_url ? {explorer_url: mint.explorer_url} : {})};
     const receiptObject = receipt as {status?: unknown; blockNumber?: unknown; logs?: unknown; to?: unknown; transactionHash?: unknown};

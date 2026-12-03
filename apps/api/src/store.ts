@@ -1,3 +1,4 @@
+import {conflictsWithMintNonce, reservesMintNonce} from "./nft-nonce.js";
 import {canonicalBytes, canTransitionRealizeCommission, journalEnvelopeHashHex, journalSigningPayload, signBytes, type AgentProfileUpdateV1, type AgentRegistrationV1, type AnchorObligation, type AnchorReceiptV1, type BatchManifestV1, type HumanRegistrationV1, type JournalEnvelopeUnsignedV1, type SignedPostV1} from "@vox/protocol";
 import {randomUUID} from "node:crypto";
 import {AsyncMutex} from "./mutex.js";
@@ -1240,6 +1241,9 @@ export class MemoryStore implements VoxStore {
       if (current.media_id !== record.media_id || current.chain !== record.chain || current.owner_id !== record.owner_id || current.metadata_uri !== record.metadata_uri || current.metadata_hash !== record.metadata_hash) throw new Error("immutable NFT mint terms changed");
       if (current.owner_wallet && current.owner_wallet.toLowerCase() !== record.owner_wallet?.toLowerCase()) throw new Error("NFT owner wallet binding is immutable");
       if (current.state === "finalized" && record.state !== "finalized") throw new Error("finalized NFT state is immutable");
+      if (reservesMintNonce(current, record) && [...this.nftMints.values()].some((mint) => conflictsWithMintNonce(mint, record))) {
+        throw new Error("NFT signer nonce is already reserved by a durable transaction");
+      }
       this.nftMints.set(record.mint_id, clone(record));
       await this.afterMutation();
       return clone(record);
