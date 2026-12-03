@@ -1088,7 +1088,7 @@ export class MemoryStore implements VoxStore {
   async listRealizeCommissions(limit: number): Promise<RealizeCommissionRecord[]> {
     const boundedLimit = Math.min(Math.max(Math.floor(limit), 1), 100);
     const generationStates = new Set(["FUNDED", "GENERATING"]);
-    const deliveryStates = new Set(["COMPLETED", "REFUND_PENDING"]);
+    const deliveryStates = new Set(["COMPLETED", "SETTLED", "REFUND_PENDING"]);
     const paymentStates = new Set(["QUOTED", "AWAITING_PAYMENT"]);
     // Keep most slots for paid generation while reserving room for delivery and quote-expiry work.
     const deliveryReserve = boundedLimit > 2 ? Math.max(1, Math.floor(boundedLimit / 5)) : boundedLimit === 2 ? 1 : 0;

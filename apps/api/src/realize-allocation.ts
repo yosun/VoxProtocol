@@ -39,6 +39,10 @@ export function isFullyAllocated(record: RealizeCommissionRecord, quote: Realize
 
 /** Completed allocation is not work unless another delivery obligation remains. */
 export function needsRealizeReconciliation(record: RealizeCommissionRecord): boolean {
+  if (record.commission.state === "SETTLED") {
+    return Boolean(record.nft_publication_consent && record.provenance_record_id && record.fulfillment_result?.status === "completed" &&
+      (!record.nft_media_ids || record.nft_media_ids.length !== record.fulfillment_result.outputs.length));
+  }
   if (record.commission.state !== "COMPLETED" || record.settlement_status !== "allocated") return true;
   if (!record.provenance_record_id || record.fulfillment_result?.status !== "completed") return true;
   if (record.nft_publication_consent && record.fulfillment_result?.status === "completed" &&

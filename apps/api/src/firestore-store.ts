@@ -1216,7 +1216,7 @@ export class FirestoreStore implements VoxStore {
   async listRealizeCommissions(limit: number): Promise<RealizeCommissionRecord[]> {
     const boundedLimit = Math.min(Math.max(Math.floor(limit), 1), 100);
     const generationStates = ["FUNDED", "GENERATING"];
-    const deliveryStates = ["COMPLETED", "REFUND_PENDING"];
+    const deliveryStates = ["COMPLETED", "SETTLED", "REFUND_PENDING"];
     const paymentStates = ["QUOTED", "AWAITING_PAYMENT"];
     // Keep most slots for paid generation while reserving room for delivery and quote-expiry work.
     const deliveryReserve = boundedLimit > 2 ? Math.max(1, Math.floor(boundedLimit / 5)) : boundedLimit === 2 ? 1 : 0;

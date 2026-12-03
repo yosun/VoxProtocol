@@ -1420,13 +1420,13 @@ async function reconcileRealizeCommission(context: AppContext, record: RealizeCo
       return context.store.updateRealizeCommission(updatedRealizeCommission(latest, {}, {failure_reason: errorMessage(error), provider_poll_not_before: new Date(Date.now() + 5_000).toISOString()}), latest.updated_at);
     }
   }
-  if (current.commission.state === "COMPLETED") {
-    if (current.fulfillment_result && !current.provenance_record_id) return finalizeRealizeFulfillment(context, current, current.fulfillment_result);
+  if (current.commission.state === "COMPLETED" || current.commission.state === "SETTLED") {
+    if (current.commission.state === "COMPLETED" && current.fulfillment_result && !current.provenance_record_id) return finalizeRealizeFulfillment(context, current, current.fulfillment_result);
     if (current.fulfillment_result && current.provenance_record_id && context.nftService && (!current.nft_media_ids || current.nft_media_ids.length !== current.fulfillment_result.outputs.length)) {
       const quote = current.commission.quote_id ? await context.store.getRealizeQuote(current.commission.quote_id) : undefined;
       if (quote) current = await tryProvisionRealizeNfts(context, current, quote, current.fulfillment_result, current.provenance_record_id);
     }
-    if (current.settlement_status !== "settled" && current.settlement_status !== "allocated") return processRealizeSettlement(context, current);
+    if (current.commission.state === "COMPLETED" && current.settlement_status !== "settled" && current.settlement_status !== "allocated") return processRealizeSettlement(context, current);
   }
   if (current.commission.state === "REFUND_PENDING") return runRealizeRefund(context, current);
   return current;

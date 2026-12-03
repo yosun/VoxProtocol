@@ -20,6 +20,7 @@ describe("Realize reconciliation queue", () => {
       allocated.provenance_record_id = "provenance";
       allocated.fulfillment_result = {status: "completed", outputs: []} as unknown as RealizeCommissionRecord["fulfillment_result"];
       await store.createRealizeCommission(allocated);
+      await store.createRealizeCommission(commissionRecord(`settled-old-${index}`, "SETTLED", "2019-01-01T00:00:00.000Z"));
     }
     const pending = commissionRecord("pending", "COMPLETED", "2026-01-01T00:00:00.000Z");
     await store.createRealizeCommission(pending);

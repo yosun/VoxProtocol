@@ -69,4 +69,14 @@ describe("treasury-held allocation accounting", () => {
     record.nft_media_ids = ["media"];
     expect(needsRealizeReconciliation(record)).toBe(false);
   });
+
+  it("keeps settled jobs with optional NFT publication outstanding in the queue", () => {
+    const {record} = fixture();
+    record.commission.state = "SETTLED";
+    expect(needsRealizeReconciliation(record)).toBe(false);
+    record.nft_publication_consent = true;
+    expect(needsRealizeReconciliation(record)).toBe(true);
+    record.nft_media_ids = ["media"];
+    expect(needsRealizeReconciliation(record)).toBe(false);
+  });
 });
