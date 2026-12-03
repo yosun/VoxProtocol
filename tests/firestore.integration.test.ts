@@ -200,6 +200,7 @@ firestoreDescribe("Firestore emulator transactional integration", () => {
     const signer = "0x" + createHash("sha256").update(randomUUID()).digest("hex").slice(0, 40);
     const mints = await Promise.all(stores.map((store, index) => store.createNftMint({
       mint_id: "nonce-race:" + randomUUID(), media_id: "media:" + index, owner_id: "human:" + index,
+      next_attempt_at: "2100-01-01T00:00:00.000Z",
       chain: "monad:testnet", state: "queued", metadata_uri: "https://example.test/metadata",
       metadata_hash: "a".repeat(64), attempts: 0, created_at: timestamp, updated_at: timestamp
     })));
