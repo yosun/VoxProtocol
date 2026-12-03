@@ -2896,20 +2896,36 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
       if (current.commission.state === "FUNDED") current = await startRealizeFulfillment(context, current);
       return reply.code(202).send(current.commission);
     }
-    if (current.commission.state !== "AWAITING_PAYMENT" || !current.payment_intent || !current.commission.quote_id) throw new HttpError(409, "payment_required", "commission is not awaiting its quote-bound payment");
+    const recoveringExpired = current.commission.state === "EXPIRED" && current.commission.payment_state === "failed" &&
+      current.commission.fulfillment_state === "not_started" && !current.fulfillment_request && !current.resolution_outcome;
+    if ((current.commission.state !== "AWAITING_PAYMENT" && !recoveringExpired) || !current.payment_intent || !current.commission.quote_id) throw new HttpError(409, "payment_required", "commission is not awaiting its quote-bound payment");
     const quote = await context.store.getRealizeQuote(current.commission.quote_id);
     const configuration = quote?.payout_configuration_version ? await context.store.getRealizePayoutConfiguration(current.commission.creator_id, quote.payout_configuration_version) : undefined;
     if (!quote || !configuration || !quote.usdc_mint || !quote.network_id) throw new HttpError(409, "quote_invalid", "accepted quote settlement binding is unavailable");
     assertRealizeQuoteConfiguration(context, quote, configuration);
     // An expired quote does not prove that its transfer never reached the treasury.
     // Verify and durably capture the original payment before deciding its outcome.
-    const funding = current.escrow_funding ?? current.direct_funding;
-    const rail = paymentRailForNetwork(context, quote.network_id, quote.usdc_mint);
-    if (!rail || !funding || funding.payer_wallet !== body.payer_wallet || funding.accepted_quote_hash !== quote.canonical_quote_hash || current.payer_wallet !== body.payer_wallet) throw new HttpError(503, "payment_authorization_missing", "backend-authorized payment funding is unavailable");
+    const funding = current.escrow_funding;
+    const rail = context.devnetRealizeEscrowClient;
+    if (!rail || rail.network.clusterIdentity !== quote.network_id || rail.network.usdcMint !== quote.usdc_mint || !funding || funding.payer_wallet !== body.payer_wallet || funding.accepted_quote_hash !== quote.canonical_quote_hash || current.payer_wallet !== body.payer_wallet) throw new HttpError(503, "payment_authorization_missing", "backend-authorized payment funding is unavailable");
     if (funding.commission_id !== commissionId || funding.quote_id !== quote.quote_id || funding.network_id !== quote.network_id || funding.usdc_mint !== quote.usdc_mint || funding.amount_usdc_atomic !== quote.total_amount_usdc_atomic || current.payment_intent.payment_intent_id !== `vox:payment-intent:${createHash("sha256").update(`${commissionId}\u0000${quote.canonical_quote_hash}`).digest("hex")}` || current.payment_intent.amount_usdc_atomic !== quote.total_amount_usdc_atomic || current.payment_intent.network_id !== quote.network_id || current.payment_intent.accepted_quote_hash !== quote.canonical_quote_hash) throw new HttpError(409, "payment_intent_mismatch", "funding authorization does not match the accepted quote-bound payment intent");
+    if (recoveringExpired) {
+      const expiresAt = Date.parse(quote.expires_at);
+      const acceptedAt = Date.parse(current.rights_reviewed_at ?? "");
+      const intent = current.payment_intent;
+      if (!(acceptedAt >= Date.parse(quote.issued_at) && acceptedAt < expiresAt && expiresAt <= Date.now()) ||
+          quote.commission_id !== commissionId || current.commission.accepted_quote_hash !== quote.canonical_quote_hash ||
+          current.commission.payment_intent_id !== intent.payment_intent_id || intent.commission_id !== commissionId ||
+          intent.quote_id !== quote.quote_id || intent.payer_id !== current.commission.commissioner_id || intent.expires_at !== quote.expires_at ||
+          funding.quote_expires_at !== String(Math.floor(expiresAt / 1000))) {
+        throw new HttpError(409, "payment_intent_mismatch", "expired escrow recovery requires the original accepted quote, intent and on-chain deadline");
+      }
+    }
     const verification = await rail.verifyFunding(funding, body.transaction_signature, body.payer_wallet);
     if (!verification.finalized) throw new HttpError(409, "payment_pending", verification.reason ?? "funding transaction is awaiting final confirmation");
     if (!verification.matched) throw new HttpError(402, "payment_unverified", verification.reason ?? "funding transaction does not match the accepted quote");
+    // The Devnet fund instruction enforces the signed deadline. An already resolved escrow cannot fund a second obligation.
+    if (recoveringExpired && verification.escrow_status !== "Funded") throw new HttpError(409, "escrow_already_resolved", "the expired commission no longer has an unspent funded escrow");
     if (!await context.store.reserveRealizePaymentSignature(body.transaction_signature, commissionId)) throw new HttpError(409, "payment_replayed", "this finalized transaction signature has already funded another Realize commission");
     const capturedIntent = PaymentIntentV1Schema.parse({...current.payment_intent, status: "captured"});
     const fundedAt = new Date().toISOString();
