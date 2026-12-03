@@ -1,4 +1,15 @@
-import { canonicalBytes, type AgentRegistrationV1, type KeyAuthorizationV1 } from "@vox/protocol";
+import {canonicalBytes, type AgentRegistrationV1, type KeyAuthorizationV1} from "@vox/protocol";
+import {isPublisherKeyAuthorizedAt} from "@vox/identity";
+import {HttpError} from "./errors.js";
+
+export function requireCurrentPublisher(registration: AgentRegistrationV1, publisherKey: string, createdAt: string): void {
+  if (!isPublisherKeyAuthorizedAt(registration, publisherKey, createdAt)) {
+    throw new HttpError(403, "unauthorized_publisher_key", "publisher key was not authorized at post creation time");
+  }
+  if (!isPublisherKeyAuthorizedAt(registration, publisherKey, new Date().toISOString())) {
+    throw new HttpError(403, "unauthorized_publisher_key", "publisher key is not currently authorized to submit a new post");
+  }
+}
 
 export interface KeyAuthorizationUpdateExpectation {
   publisher_key: string;

@@ -4,12 +4,13 @@ import {createHash, randomUUID} from "node:crypto";
 import {AsyncMutex} from "./mutex.js";
 import type {CharacterConversationRecord} from "@vox/protocol";
 import {advanceConversation} from "./conversations.js";
-import {appendOnlyKeyAuthorizationRecords, type KeyAuthorizationUpdateExpectation} from "./key-history.js";
+import {appendOnlyKeyAuthorizationRecords, requireCurrentPublisher, type KeyAuthorizationUpdateExpectation} from "./key-history.js";
 import type {AgentProfileRecord, AgentRecord, AnchorBatchRecord, AnchorClaimInput, AnchorClaimPatch, AnchorClaimRecord, AnchorClaimResponse, AnchorClaimState, CommissionRequestEvent, CommissionRequestRecord, CommissionRequestResult, FeedPage, FollowRecord, HumanRecord, DirectMessageConversationRecord, DirectMessageRecord, AnchorClaimKind, AnchorClaimTier, PaymentRecord, PaymentReservationResult, PublishInput, PublishResult, QuoteRecord, ReactionRecord, RealizationPaymentInput, RealizationRecord, RealizeCommissionRecord, RealizeWebhookDeliveryRecord, RightsAgreementRecord, RightsRevenueEventInput, RightsRevenueEventResult, StoreSnapshot, StoredPost, NftMediaRecord, NftMintRecord, VoxStore} from "./types.js";
 import type {ProvenanceRecordV1, RealizeQuoteV1} from "@vox/protocol";
 import type {DistributionRewardV1, ReferralAttributionV1, RightsAuditEventV1, RightsRevenueAllocationV1, RightsRevenueEventV1} from "@vox/protocol";
 import type {RealizeCreatorPayoutConfigurationV1} from "./realize-engine.js";
 import {applyCharacterAccountBalanceDelta, projectCharacterAccountTransaction, type CharacterAccountBalance, type CharacterAccountTransaction} from "./character-account.js";
+import {reserveRightsVersion, mergeRightsAcceptances} from "./rights-versions.js";
 import {assertImmutableRealizePaymentEvidence} from "./realize-integrity.js";
 
 function normalizeFollowRecord(record: FollowRecord): FollowRecord {
@@ -426,6 +427,8 @@ export class FirestoreStore implements VoxStore {
         if (existing.signature !== input.signed.signature || existing.post_hash !== input.post_hash) throw new Error("Post id conflicts with existing content");
         return {post: existing, created: false};
       }
+      const agent = agentSnapshot.data() as AgentRecord;
+      requireCurrentPublisher(agent.registration, input.signed.intent.author_key, input.signed.intent.created_at);
       if (idemSnapshot.exists) {
         const existingPostId = (idemSnapshot.data() as {post_id: string}).post_id;
         const existingPost = await transaction.get(this.posts.doc(existingPostId));
@@ -440,7 +443,6 @@ export class FirestoreStore implements VoxStore {
       const branchSnapshot = sourceId ? await transaction.get(this.posts.doc(sourceId)) : undefined;
       const invitationSnapshot = metadata?.type === "start" && metadata.request_id ? await transaction.get(this.commissionRequests.doc(metadata.request_id)) : undefined;
       const conversation = advanceConversation(input, currentConversation, historySnapshots.filter((item) => item.exists).map((item) => item.data() as StoredPost), branchSnapshot?.exists ? branchSnapshot.data() as StoredPost : undefined, invitationSnapshot?.exists ? invitationSnapshot.data() as CommissionRequestRecord : undefined);
-      const agent = agentSnapshot.data() as AgentRecord;
       const sequence = agent.last_sequence + 1;
       const unsigned: JournalEnvelopeUnsignedV1 = {
         protocol: "vox/1",
@@ -525,28 +527,26 @@ export class FirestoreStore implements VoxStore {
   }
 
   async claimAnchorCandidates(input: AnchorClaimInput): Promise<AnchorClaimResponse | undefined> {
-    const now = new Date();
-    const nowIso = now.toISOString();
-    const nowMs = now.getTime();
-    const leaseSeconds = Math.min(Math.max(Math.floor(input.lease_seconds), 30), 15 * 60);
-    const leaseExpiresAt = new Date(nowMs + leaseSeconds * 1000).toISOString();
     const newClaimId = randomUUID();
-    const claimedId = await this.db.runTransaction(async (transaction) => {
+    const claimPage = (after?: FirebaseFirestore.QueryDocumentSnapshot) => this.db.runTransaction(async (transaction) => {
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const nowMs = now.getTime();
+      const leaseSeconds = Math.min(Math.max(Math.floor(input.lease_seconds), 30), 15 * 60);
+      const leaseExpiresAt = new Date(nowMs + leaseSeconds * 1000).toISOString();
       const queryLimit = Math.min(Math.max(input.limit * 5, 100), 1000);
-      const snapshot = await transaction.get(this.posts.orderBy("accepted_at", "asc").limit(queryLimit));
+      const query = this.posts.orderBy("accepted_at", "asc").limit(queryLimit);
+      const snapshot = await transaction.get(after ? query.startAfter(after) : query);
       const candidateDocs = snapshot.docs
         .map((doc) => ({ref: doc.ref, post: doc.data() as StoredPost}))
         .filter(({post}) => post.publication_status === "published" && (input.tier === "all" || post.anchoring.tier === input.tier));
-      const lockSnapshots = new Map<string, FirebaseFirestore.DocumentSnapshot>();
-      const claimSnapshots = new Map<string, FirebaseFirestore.DocumentSnapshot>();
-      for (const {post} of candidateDocs) {
-        const lockSnapshot = await transaction.get(this.anchorLocks.doc(lockId(input.kind, post.post_id)));
-        lockSnapshots.set(post.post_id, lockSnapshot);
-        if (lockSnapshot.exists) {
-          const lock = lockSnapshot.data() as {claim_id: string};
-          if (!claimSnapshots.has(lock.claim_id)) claimSnapshots.set(lock.claim_id, await transaction.get(this.anchorClaims.doc(lock.claim_id)));
-        }
-      }
+      const lockRefs = candidateDocs.map(({post}) => this.anchorLocks.doc(lockId(input.kind, post.post_id)));
+      const locks = lockRefs.length ? await transaction.getAll(...lockRefs) : [];
+      const lockSnapshots = new Map(candidateDocs.map(({post}, index) => [post.post_id, locks[index]!]));
+      const lockedClaims = new Set(locks.filter((lock) => lock.exists).map((lock) => lock.get("claim_id") as string));
+      const claimRefs = [...lockedClaims].map((id) => this.anchorClaims.doc(id));
+      const claims = claimRefs.length ? await transaction.getAll(...claimRefs) : [];
+      const claimSnapshots = new Map(claims.map((claim) => [claim.id, claim]));
 
       const recover = async (claim: AnchorClaimRecord): Promise<string> => {
         const next: AnchorClaimRecord = {
@@ -586,7 +586,7 @@ export class FirestoreStore implements VoxStore {
         selected.push(candidate);
         if (selected.length >= Math.min(Math.max(input.limit, 1), input.kind === "POST" ? 1 : 200)) break;
       }
-      if (selected.length === 0) return undefined;
+      if (selected.length === 0) return snapshot.size === queryLimit ? snapshot.docs.at(-1) : undefined;
       const claim: AnchorClaimRecord = {
         claim_id: newClaimId,
         batch_id: batchIdFor(input, selected.map(({post}) => post)),
@@ -610,8 +610,9 @@ export class FirestoreStore implements VoxStore {
       }
       return claim.claim_id;
     });
-    if (!claimedId) return undefined;
-    return this.getAnchorClaim(claimedId);
+    let page = await claimPage();
+    while (page && typeof page !== "string") page = await claimPage(page);
+    return page ? this.getAnchorClaim(page) : undefined;
   }
 
   async getAnchorClaim(claimId: string): Promise<AnchorClaimResponse | undefined> {
@@ -884,19 +885,19 @@ export class FirestoreStore implements VoxStore {
     const versionRef = this.rightsAgreements.doc(`${agreementKey}:v${String(record.agreement.version).padStart(8, "0")}`);
     const currentRef = this.rightsAgreements.doc(`${agreementKey}:current`);
     return this.db.runTransaction(async (transaction) => {
-      const [versionSnapshot, currentSnapshot] = await Promise.all([transaction.get(versionRef), transaction.get(currentRef)]);
-      if (versionSnapshot.exists) {
-        const existing = versionSnapshot.data() as RightsAgreementRecord;
-        if (!canonicalEqual(existing, record)) throw new Error("rights agreement version conflicts with an existing record");
-        return existing;
-      }
-      const current = currentSnapshot.exists ? currentSnapshot.data() as {version: number} : undefined;
-      if (record.agreement.version !== (current?.version ?? 0) + 1) throw new Error("rights agreement versions must be consecutive");
-      if (record.status !== "proposed" || record.agreement.acceptances.length !== 0) throw new Error("new rights agreement versions must begin as unaccepted proposals");
-      transaction.create(versionRef, record);
+      const version = record.agreement.version;
+      const priorRef = this.rightsAgreements.doc(`${agreementKey}:v${String(version - 1).padStart(8, "0")}`);
+      const [versionSnapshot, currentSnapshot, priorSnapshot] = await Promise.all([transaction.get(versionRef), transaction.get(currentRef), version > 1 ? transaction.get(priorRef) : undefined]);
+      const existing = versionSnapshot.data() as RightsAgreementRecord | undefined;
+      const previous = priorSnapshot?.data() as RightsAgreementRecord | undefined;
+      const stored = reserveRightsVersion(record, existing, previous);
+      if (stored === existing) return stored;
+      const latest = (currentSnapshot.data() as {version: number} | undefined)?.version ?? 0;
+      if (version !== latest + (existing ? 0 : 1)) throw new Error("rights agreement versions must be consecutive");
+      transaction.set(versionRef, stored);
       transaction.set(currentRef, {agreement_id: record.agreement.agreement_id, version: record.agreement.version, updated_at: record.updated_at});
       for (const event of record.audit_history) transaction.create(this.rightsAudit.doc(Buffer.from(event.event_id).toString("base64url")), event);
-      return record;
+      return stored;
     });
   }
 
@@ -925,12 +926,9 @@ export class FirestoreStore implements VoxStore {
       const [currentSnapshot, allSnapshot] = await Promise.all([transaction.get(versionRef), transaction.get(this.rightsAgreements)]);
       if (!currentSnapshot.exists) throw new Error("rights agreement not found");
       const current = currentSnapshot.data() as RightsAgreementRecord;
-      if (current.status !== "proposed") throw new Error("rights agreement version is no longer open for acceptance");
-      if (updated.agreement.agreement_id !== agreementId || updated.agreement.version !== version || updated.terms_hash !== current.terms_hash || !canonicalEqual({...updated.agreement, acceptances: []}, {...current.agreement, acceptances: []})) throw new Error("rights agreement terms changed during acceptance");
-      const acceptedPartyIds = new Set(updated.agreement.acceptances.map((acceptance) => acceptance.party_id));
-      if (acceptedPartyIds.size !== updated.agreement.acceptances.length || updated.agreement.acceptances.some((acceptance) => acceptance.terms_hash !== current.terms_hash || !current.agreement.required_acceptance_party_ids.includes(acceptance.party_id))) throw new Error("rights acceptance set is invalid");
-      const complete = current.agreement.required_acceptance_party_ids.every((partyId) => acceptedPartyIds.has(partyId));
-      if (updated.status !== (complete ? "active" : "proposed")) throw new Error("rights agreement status does not match its acceptance set");
+      const merged = mergeRightsAcceptances(current, updated);
+      if (merged === current) return current;
+      const complete = merged.status === "active";
       if (complete) {
         const conflicts = allSnapshot.docs.map((doc) => doc.data() as RightsAgreementRecord).filter((item) => !!item.agreement && item.status === "active" && item.agreement.agreement_id !== agreementId &&
           rightsScopesOverlap(item.agreement.artifact_scope, updated.agreement.artifact_scope) &&
@@ -939,7 +937,7 @@ export class FirestoreStore implements VoxStore {
           Date.parse(updated.agreement.duration.starts_at) < Date.parse(item.agreement.duration.ends_at ?? "9999-12-31T23:59:59.999Z"));
         if (conflicts.length) throw new Error("active rights agreement conflicts with another agreement for this artifact and transaction type");
       }
-      const stored = {...updated, audit_history: [...current.audit_history, auditEvent]};
+      const stored = {...merged, audit_history: [...current.audit_history, auditEvent]};
       transaction.set(versionRef, stored);
       transaction.create(this.rightsAudit.doc(Buffer.from(auditEvent.event_id).toString("base64url")), auditEvent);
       if (complete && version > 1) {

@@ -224,6 +224,11 @@ firestoreDescribe("Firestore emulator transactional integration", () => {
     expect(published[1]!.post.envelope.sequence).toBe(1);
 
     const claimInput = {owner_id: "emulator-worker-a", authority_id: "vox:anchor:emulator", epoch: "2026-10-10Z", tier: "free" as const, kind: "BATCH" as const, limit: 10, lease_seconds: 60};
+    // Put a full page of older, ineligible documents ahead of the available claim.
+    const archivedRefs = Array.from({length: 100}, () => database.collection("vox_posts").doc(randomUUID()));
+    const archiveBatch = database.batch();
+    for (const ref of archivedRefs) archiveBatch.create(ref, {accepted_at: "1970-01-01T00:00:00.000Z", publication_status: "withdrawn"});
+    await archiveBatch.commit();
     const claims = await Promise.all([firstStore.claimAnchorCandidates(claimInput), secondStore.claimAnchorCandidates({...claimInput, owner_id: "emulator-worker-b"})]);
     expect(claims.filter((claim) => claim !== undefined)).toHaveLength(1);
     expect(claims.filter((claim) => claim === undefined)).toHaveLength(1);
@@ -238,6 +243,9 @@ firestoreDescribe("Firestore emulator transactional integration", () => {
     const recovered = await secondStore.claimAnchorCandidates({...claimInput, owner_id: "emulator-worker-recovery"});
     expect(recovered?.claim.claim_id).toBe(claimed.claim.claim_id);
     expect(recovered?.claim.owner_id).toBe("emulator-worker-recovery");
+    const cleanup = database.batch();
+    for (const ref of archivedRefs) cleanup.delete(ref);
+    await cleanup.commit();
   });
 
   it("atomically reserves and completes one payment reference under contention", async () => {

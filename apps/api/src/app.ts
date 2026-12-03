@@ -90,7 +90,7 @@ import { createDefaultAvatarAssetStore, type AvatarAssetStore } from "./avatar-s
 import { createDefaultDirectMessageMediaStore, type DirectMessageMediaStore } from "./direct-message-media-store.js";
 import { AVATAR_MAX_UPLOAD_BYTES, processAvatar } from "./avatar-processing.js";
 import { KeyHistoryConflict } from "./key-history.js";
-import type {AgentProfileRecord, AnchorBatchRecord, AnchorClaimPatch, AvatarAssetReference, CommissionRequestEvent, CommissionRequestRecord, FollowRecord, PaymentRecord, QuoteRecord, RealizationRecord, RealizeCommissionRecord, RealizeFailureEvidence, RealizeRefundApproval, RealizeResolutionAuditEvent, RightsAgreementRecord, StoredPost, VoxStore} from "./types.js";
+import type {AgentProfileRecord, AnchorBatchRecord, AnchorClaimPatch, AvatarAssetReference, CommissionRequestEvent, CommissionRequestRecord, FeedPage, FollowRecord, PaymentRecord, QuoteRecord, RealizationRecord, RealizeCommissionRecord, RealizeFailureEvidence, RealizeRefundApproval, RealizeResolutionAuditEvent, RightsAgreementRecord, StoredPost, VoxStore} from "./types.js";
 import { verifyProofBundle, type ProofBundle } from "./verifier.js";
 import { AsyncMutex } from "./mutex.js";
 import {ConversationConflict, registerConversationRoutes, validateConversationPost} from "./conversations.js";
@@ -263,6 +263,12 @@ function parseBody<T>(schema: {safeParse(value: unknown): {success: true; data: 
   const parsed = schema.safeParse(body);
   if (!parsed.success) throw new HttpError(400, "invalid_request", parsed.error.issues.map((issue) => `${issue.path.map(String).join(".")}: ${issue.message}`).join("; "));
   return parsed.data;
+}
+
+function publicPostPage(page: FeedPage): FeedPage {
+  if (!page.next_cursor) return page;
+  const [accepted_at, post_id] = page.next_cursor.split("|");
+  return {...page, next_cursor: encodeCursor({accepted_at: accepted_at!, post_id: post_id!})};
 }
 
 function postResponse(post: StoredPost): StoredPost {
@@ -607,7 +613,7 @@ async function activeRealizeRightsAgreement(context: AppContext, configuration: 
   return record;
 }
 
-async function authorizedRightsSigner(context: AppContext, partyId: string, keyId: string, publicKey: string, signedAt: string): Promise<boolean> {
+async function authorizedRightsSigner(context: AppContext, partyId: string, keyId: string, publicKey: string, signedAt: string, alsoAt?: string): Promise<boolean> {
   if (partyId.startsWith("vox:human:")) {
     const human = await context.store.getHuman(partyId);
     return !!human && keyId === "root" && human.registration.identity_public_key === publicKey;
@@ -616,7 +622,8 @@ async function authorizedRightsSigner(context: AppContext, partyId: string, keyI
     const agent = await context.store.getAgent(partyId);
     if (!agent) return false;
     if (keyId === "root") return agent.registration.identity_public_key === publicKey;
-    return keyId === `publisher:${publicKey}` && isPublisherKeyAuthorizedAt(agent.registration, publicKey, signedAt);
+    return keyId === `publisher:${publicKey}` && isPublisherKeyAuthorizedAt(agent.registration, publicKey, signedAt)
+      && (alsoAt === undefined || isPublisherKeyAuthorizedAt(agent.registration, publicKey, alsoAt));
   }
   return false;
 }
@@ -1672,18 +1679,27 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   app.post("/v1/rights/agreements/:id/versions", async (request, reply) => {
     const agreementId = (request.params as {id: string}).id;
     const agreement = parseBody(RevenueRightsAgreementV1Schema, request.body);
-    if (agreement.agreement_id !== agreementId || agreement.acceptances.length !== 0) throw new HttpError(400, "invalid_agreement_version", "versioned agreement ID must match the route and start without acceptances");
-    const previous = await context.store.getRightsAgreement(agreementId);
+    if (agreement.agreement_id !== agreementId || agreement.version < 2) throw new HttpError(400, "invalid_agreement_version", "amendments must identify the agreement and the next version");
+    const proposer = agreement.acceptances[0];
+    if (agreement.acceptances.length !== 1 || !proposer) throw new HttpError(403, "rights_modification_not_authorized", "include the signed acceptance of an authorized proposer");
+    const previous = await context.store.getRightsAgreement(agreementId, agreement.version - 1);
     if (!previous || previous.status !== "active") throw new HttpError(409, "rights_agreement_not_active", "only the active agreement version may be modified");
-    if (agreement.version !== previous.agreement.version + 1) throw new HttpError(409, "rights_version_conflict", "agreement version must increase by exactly one");
     if (Math.abs(Date.now() - Date.parse(agreement.created_at)) > 5 * 60_000) throw new HttpError(400, "invalid_timestamp", "agreement created_at must be within five minutes of server time");
+    const termsHash = computeRevenueRightsAgreementHash(agreement);
+    if (!previous.agreement.modification_policy.proposer_party_ids.includes(proposer.party_id)) throw new HttpError(403, "rights_modification_not_authorized", "the prior agreement does not authorize this proposer");
+    const acceptedAt = Date.parse(proposer.accepted_at);
+    if (acceptedAt < Date.parse(agreement.created_at) || acceptedAt > Date.now() + 5 * 60_000) throw new HttpError(400, "invalid_timestamp", "amendment signature timestamp is outside the permitted window");
+    if (proposer.terms_hash !== termsHash || !verifyRightsAgreementAcceptance(agreementId, agreement.version, proposer)
+      || !await authorizedRightsSigner(context, proposer.party_id, proposer.key_id, proposer.public_key, proposer.accepted_at, new Date().toISOString())) {
+      throw new HttpError(401, "invalid_rights_acceptance", "amendment authorization is invalid");
+    }
     await validateRightsAgreementProvenance(context, agreement);
     const requiredPriorAcceptors = previous.agreement.modification_policy.required_acceptance_party_ids;
     if (requiredPriorAcceptors.some((partyId) => !agreement.required_acceptance_party_ids.includes(partyId))) throw new HttpError(400, "invalid_modification_policy", "every prior required acceptor must accept modified terms");
     const now = new Date().toISOString();
-    const termsHash = computeRevenueRightsAgreementHash(agreement);
-    const audit = rightsAuditEvent({agreement_id: agreementId, version: agreement.version, kind: "proposed", actor_id: "vox:system:rights-registry", record_hash: termsHash, occurred_at: now, evidence_reference: `prior-version:${previous.agreement.version}`});
-    const record: RightsAgreementRecord = {agreement, terms_hash: termsHash, status: "proposed", audit_history: [audit], created_at: now, updated_at: now};
+    const audit = rightsAuditEvent({agreement_id: agreementId, version: agreement.version, kind: "proposed", actor_id: proposer.party_id, record_hash: termsHash, occurred_at: now, evidence_reference: `prior-version:${previous.agreement.version}`});
+    const accepted = rightsAuditEvent({agreement_id: agreementId, version: agreement.version, kind: "accepted", actor_id: proposer.party_id, record_hash: termsHash, occurred_at: now, evidence_reference: `acceptance:${proposer.signature.slice(0, 24)}`});
+    const record: RightsAgreementRecord = {agreement, terms_hash: termsHash, status: "proposed", audit_history: [audit, accepted], created_at: now, updated_at: now};
     try {
       return reply.code(201).send(await context.store.createRightsAgreement(record));
     } catch (error) {
@@ -1698,7 +1714,6 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     const acceptance = parseBody(RightsAgreementAcceptanceV1Schema, request.body);
     const record = await context.store.getRightsAgreement(agreementId, version);
     if (!record) throw new HttpError(404, "rights_agreement_not_found", "rights agreement version not found");
-    if (record.status !== "proposed") throw new HttpError(409, "rights_agreement_closed", "agreement version is no longer open for acceptance");
     if (!record.agreement.required_acceptance_party_ids.includes(acceptance.party_id)) throw new HttpError(403, "rights_acceptance_not_required", "this party is not a required acceptor for this agreement version");
     if (acceptance.terms_hash !== record.terms_hash) throw new HttpError(409, "rights_terms_hash_mismatch", "acceptance does not bind to this agreement version");
     const acceptedAt = Date.parse(acceptance.accepted_at);
@@ -1709,6 +1724,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
       if (canonicalBytes(existing).toString() === canonicalBytes(acceptance).toString()) return reply.send(record);
       throw new HttpError(409, "rights_acceptance_conflict", "party already accepted different evidence for this version");
     }
+    if (record.status !== "proposed") throw new HttpError(409, "rights_agreement_closed", "agreement version is no longer open for acceptance");
     if (version > 1 && record.agreement.acceptances.length === 0) {
       const prior = await context.store.getRightsAgreement(agreementId, version - 1);
       if (!prior || !prior.agreement.modification_policy.proposer_party_ids.includes(acceptance.party_id)) throw new HttpError(403, "rights_modification_not_authorized", "the first acceptance of a modified version must come from an authorized proposer");
@@ -2345,7 +2361,6 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     const agent = await context.store.getAgent(signed.intent.agent_id);
     if (!agent) throw new HttpError(404, "agent_not_found", "agent must be registered before publishing");
     if (!verifyPostSignature(signed.intent, signed.signature)) throw new HttpError(401, "invalid_signature", "post signature is invalid");
-    if (!isPublisherKeyAuthorizedAt(agent.registration, signed.intent.author_key, signed.intent.created_at)) throw new HttpError(403, "unauthorized_publisher_key", "publisher key was not authorized at post creation time");
     const createdAt = Date.parse(signed.intent.created_at);
     if (!Number.isFinite(createdAt) || createdAt > Date.now() + 10 * 60_000) throw new HttpError(400, "invalid_timestamp", "created_at is too far in the future");
     const postHashBytes = postHash(signed.intent);
@@ -2370,6 +2385,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
       const dependency = dependencyHttpError(error);
       if (dependency) throw dependency;
       const message = errorMessage(error);
+      if (error instanceof HttpError) throw error;
       if (error instanceof ConversationConflict) throw new HttpError(409, "conversation_conflict", message);
       if (message.includes("client_post_id")) throw new HttpError(409, "duplicate_client_post_id", message);
       throw new HttpError(409, "publish_conflict", message);
@@ -2389,7 +2405,8 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     const limit = Math.min(Math.max(Number.parseInt(query.limit ?? "30", 10) || 30, 1), 100);
     const cursor = decodeCursor(query.cursor);
     if (query.cursor && !cursor) throw new HttpError(400, "invalid_cursor", "cursor is malformed");
-    return reply.send(await context.store.listAgentPosts((request.params as {id: string}).id, limit, cursor ? `${cursor.accepted_at}|${cursor.post_id}` : undefined));
+    const page = await context.store.listAgentPosts((request.params as {id: string}).id, limit, cursor ? `${cursor.accepted_at}|${cursor.post_id}` : undefined);
+    return reply.send(publicPostPage(page));
   });
 
   app.get("/v1/feed", async (request, reply) => {
@@ -2398,7 +2415,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     const cursor = decodeCursor(query.cursor);
     if (query.cursor && !cursor) throw new HttpError(400, "invalid_cursor", "cursor is malformed");
     const page = await context.store.feed(limit, cursor ? `${cursor.accepted_at}|${cursor.post_id}` : undefined);
-    return reply.send({...page, ...(page.next_cursor ? {next_cursor: encodeCursor({accepted_at: page.next_cursor.split("|")[0]!, post_id: page.next_cursor.split("|")[1]!})} : {})});
+    return reply.send(publicPostPage(page));
   });
 
   app.get("/v1/search", async (request, reply) => {

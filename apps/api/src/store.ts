@@ -1,7 +1,7 @@
 import {canonicalBytes, canTransitionRealizeCommission, journalEnvelopeHashHex, journalSigningPayload, signBytes, type AgentProfileUpdateV1, type AgentRegistrationV1, type AnchorObligation, type AnchorReceiptV1, type BatchManifestV1, type HumanRegistrationV1, type JournalEnvelopeUnsignedV1, type SignedPostV1} from "@vox/protocol";
 import {randomUUID} from "node:crypto";
 import {AsyncMutex} from "./mutex.js";
-import {appendOnlyKeyAuthorizationRecords, type KeyAuthorizationUpdateExpectation} from "./key-history.js";
+import {appendOnlyKeyAuthorizationRecords, requireCurrentPublisher, type KeyAuthorizationUpdateExpectation} from "./key-history.js";
 import type {CharacterConversationRecord} from "@vox/protocol";
 import {advanceConversation} from "./conversations.js";
 import type {AgentProfileRecord, AgentRecord, AnchorBatchRecord, AnchorClaimInput, AnchorClaimPatch, AnchorClaimRecord, AnchorClaimResponse, AnchorClaimState, AnchorClaimKind, AnchorClaimTier, CommissionRequestEvent, CommissionRequestRecord, CommissionRequestResult, FeedPage, FollowRecord, HumanRecord, DirectMessageConversationRecord, DirectMessageRecord, PaymentRecord, PaymentReservationResult, PublishInput, PublishResult, QuoteRecord, ReactionRecord, RealizationPaymentInput, RealizationRecord, RealizeCommissionRecord, RealizeWebhookDeliveryRecord, RightsAgreementRecord, RightsRevenueEventInput, RightsRevenueEventResult, StoreSnapshot, StoredPost, NftMediaRecord, NftMintRecord, VoxStore} from "./types.js";
@@ -11,6 +11,7 @@ import type {RealizeCreatorPayoutConfigurationV1} from "./realize-engine.js";
 import {projectCharacterAccountTransaction, summarizeCharacterAccount, type CharacterAccountTransaction} from "./character-account.js";
 import {UsernameConflict} from "./errors.js";
 import {canonicalUsername, isReservedUsername} from "./usernames.js";
+import {reserveRightsVersion, mergeRightsAcceptances} from "./rights-versions.js";
 import {assertImmutableRealizePaymentEvidence} from "./realize-integrity.js";
 
 function clone<T>(value: T): T {
@@ -333,6 +334,7 @@ export class MemoryStore implements VoxStore {
         if (existing.signature !== input.signed.signature || existing.post_hash !== input.post_hash) throw new Error("Post id conflicts with existing content");
         return {post: clone(existing), created: false};
       }
+      requireCurrentPublisher(agent.registration, input.signed.intent.author_key, input.signed.intent.created_at);
       for (const candidate of this.posts.values()) {
         if (candidate.intent.agent_id === input.signed.intent.agent_id && candidate.intent.client_post_id === input.signed.intent.client_post_id) {
           throw new Error("client_post_id has already been used for a different post");
@@ -828,18 +830,13 @@ export class MemoryStore implements VoxStore {
       const agreement = record.agreement;
       const key = `${agreement.agreement_id}\u0000${agreement.version}`;
       const existing = this.rightsAgreements.get(key);
-      if (existing) {
-        if (!equalCanonical(existing, record)) throw new Error("rights agreement version conflicts with an existing record");
-        return clone(existing);
-      }
-      const versions = [...this.rightsAgreements.values()].filter((item) => item.agreement.agreement_id === agreement.agreement_id);
-      const latest = versions.reduce((max, item) => Math.max(max, item.agreement.version), 0);
-      if (agreement.version !== latest + 1) throw new Error("rights agreement versions must be consecutive");
-      if (record.status !== "proposed" || agreement.acceptances.length !== 0) throw new Error("new rights agreement versions must begin as unaccepted proposals");
-      this.rightsAgreements.set(key, clone(record));
+      const previous = this.rightsAgreements.get(`${agreement.agreement_id}\u0000${agreement.version - 1}`);
+      const stored = reserveRightsVersion(record, existing, previous);
+      if (stored === existing) return clone(stored);
+      this.rightsAgreements.set(key, clone(stored));
       for (const event of record.audit_history) this.rightsAudit.set(event.event_id, clone(event));
       await this.afterMutation();
-      return clone(record);
+      return clone(stored);
     });
   }
 
@@ -859,12 +856,9 @@ export class MemoryStore implements VoxStore {
       const key = `${agreementId}\u0000${version}`;
       const current = this.rightsAgreements.get(key);
       if (!current) throw new Error("rights agreement not found");
-      if (current.status !== "proposed") throw new Error("rights agreement version is no longer open for acceptance");
-      if (updated.agreement.agreement_id !== agreementId || updated.agreement.version !== version || updated.terms_hash !== current.terms_hash || !equalCanonical({...updated.agreement, acceptances: []}, {...current.agreement, acceptances: []})) throw new Error("rights agreement terms changed during acceptance");
-      const acceptedPartyIds = new Set(updated.agreement.acceptances.map((acceptance) => acceptance.party_id));
-      if (acceptedPartyIds.size !== updated.agreement.acceptances.length || updated.agreement.acceptances.some((acceptance) => acceptance.terms_hash !== current.terms_hash || !current.agreement.required_acceptance_party_ids.includes(acceptance.party_id))) throw new Error("rights acceptance set is invalid");
-      const complete = current.agreement.required_acceptance_party_ids.every((partyId) => acceptedPartyIds.has(partyId));
-      if (updated.status !== (complete ? "active" : "proposed")) throw new Error("rights agreement status does not match its acceptance set");
+      const merged = mergeRightsAcceptances(current, updated);
+      if (merged === current) return current;
+      const complete = merged.status === "active";
       if (complete) {
         const conflict = [...this.rightsAgreements.values()].find((other) => other.status === "active" && other.agreement.agreement_id !== agreementId &&
           rightsScopesOverlap(other.agreement.artifact_scope, updated.agreement.artifact_scope) &&
@@ -873,7 +867,7 @@ export class MemoryStore implements VoxStore {
           Date.parse(updated.agreement.duration.starts_at) < Date.parse(other.agreement.duration.ends_at ?? "9999-12-31T23:59:59.999Z"));
         if (conflict) throw new Error("active rights agreement conflicts with another agreement for this artifact and transaction type");
       }
-      const stored = {...clone(updated), audit_history: [...current.audit_history, clone(auditEvent)]};
+      const stored = {...clone(merged), audit_history: [...current.audit_history, clone(auditEvent)]};
       this.rightsAgreements.set(key, stored);
       this.rightsAudit.set(auditEvent.event_id, clone(auditEvent));
       if (complete && version > 1) {

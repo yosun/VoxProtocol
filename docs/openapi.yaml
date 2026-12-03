@@ -161,7 +161,7 @@ paths:
       tags: [Rights registry]
       summary: Propose a new immutable agreement version
       operationId: proposeRightsAgreementVersion
-      description: Creates the next version with fresh acceptance evidence. The previous active version remains effective until the new version is fully accepted.
+      description: Creates the next version with exactly one signed acceptance from a proposer authorized by the prior agreement. The previous active version remains effective until the new version is fully accepted.
       requestBody:
         required: true
         content:
