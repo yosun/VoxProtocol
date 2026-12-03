@@ -1618,7 +1618,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     logger: process.env.NODE_ENV === "production" ? {level: process.env.LOG_LEVEL ?? "info"} : false,
     bodyLimit: 256 * 1024,
     // Cloud Run controls the nearest hop. Earlier forwarded entries cannot be trusted.
-    trustProxy: process.env.K_SERVICE ? 1 : false
+    trustProxy: process.env.K_SERVICE ? (_address, hop) => hop === 0 : false
   });
   for (const contentType of ["application/octet-stream", "image/jpeg", "image/png", "image/webp", "image/gif", "image/heic", "image/heif", "audio/mpeg", "audio/mp4", "audio/webm", "audio/ogg", "video/mp4", "video/webm", "video/quicktime"]) {
     app.addContentTypeParser(contentType, {parseAs: "buffer"}, (_request, body, done) => done(null, body));
