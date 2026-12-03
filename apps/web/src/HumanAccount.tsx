@@ -4,6 +4,7 @@ import {ApiError, api, type CommissionRequestRecord, type RealizeAccountCommissi
 import {getStoredRealizeIdentity, signRealizeRequest, type RealizeIdentity} from "./realize-identity.js";
 import {createAccountBackup, createHumanAccountIdentity, getHumanAccountIdentity, humanProfileUrl, protectHumanAccountIdentity, registerHumanAccount, restoreHumanAccountBackup, saveHumanAccountIdentity, type HumanAccountIdentity} from "./human-account.js";
 import {RealizeNfts} from "./RealizeNfts.js";
+import {heldAllocationExplanation, settlementLabel} from "./realize-status.js";
 
 type Mode = "create" | "restore";
 type AccountCommission = RealizeAccountCommission & {identity: RealizeIdentity};
@@ -92,10 +93,11 @@ function Activity({identity}: {identity: HumanAccountIdentity}) {
       {commissions.length > 0 && <div className="account-activity-list"><p className="account-list-label">Private Realize orders</p>{commissions.map((item) => <article className="account-activity-card" key={item.commission.commission_id}>
         <div className="account-activity-top"><strong>{item.commission.state.replaceAll("_", " ").toLowerCase()}</strong><span>{formatDate(item.commission.updated_at)}</span></div>
         <p>{String(item.commission.requested_generation_parameters.concept ?? item.commission.requested_generation_parameters.prompt ?? "Generation request")}</p>
-        <div className="account-activity-links"><span>{item.settlement_status === "settled" ? "Payment settled" : item.settlement_status.replaceAll("_", " ")}</span>{item.fulfillment_result?.outputs.map((output, index) => {
+        <div className="account-activity-links"><span>{item.settlement_status === "settled" ? "Payment settled" : settlementLabel(item.settlement_status)}</span>{item.fulfillment_result?.outputs.map((output, index) => {
           const url = output.page_url ?? output.uri;
           return url ? <a key={`${item.commission.commission_id}-${index}`} href={url} target="_blank" rel="noreferrer">Open result ↗</a> : null;
         })}</div>
+        {item.settlement_status === "allocated" && <p className="tiny muted">{heldAllocationExplanation}</p>}
         <RealizeNfts mediaIds={item.nft_media_ids ?? item.commission.nft_media_ids ?? []} identity={item.identity} />
       </article>)}</div>}
       {requests.length > 0 && <div className="account-activity-list"><p className="account-list-label">Public commission requests</p>{requests.map((item) => <article className="account-activity-card" key={item.request_id}>

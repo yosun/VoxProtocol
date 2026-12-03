@@ -360,13 +360,15 @@ export interface RealizeEscrowFunding {
 
 export type RealizeFunding = RealizeDirectFunding | RealizeEscrowFunding;
 
+export type RealizeSettlementStatus = "not_started" | "pending" | "partial" | "allocated" | "settled" | "failed";
+
 export interface RealizeCommissionStatus {
   commission: RealizeCommission;
   quote?: RealizeQuote;
   payment_intent?: {payment_intent_id: string; amount_usdc_atomic: string; expires_at: string; status: string};
   funding?: RealizeFunding;
   fulfillment_result?: {status: "queued" | "generating" | "completed" | "failed"; outputs: Array<{uri?: string; page_url?: string; sha256: string; media_type: string; byte_length: number}>; completed_at?: string};
-  settlement_status: "not_started" | "pending" | "partial" | "settled" | "failed";
+  settlement_status: RealizeSettlementStatus;
   settlement_response?: {transaction_signatures?: string[]; status?: string};
   provenance_record_id?: string;
   nft_media_ids?: string[];
@@ -376,7 +378,7 @@ export interface RealizeCommissionStatus {
 export interface RealizeAccountCommission {
   commission: RealizeCommission;
   fulfillment_result?: {status: "queued" | "generating" | "completed" | "failed"; outputs: Array<{uri?: string; page_url?: string; sha256: string; media_type: string; byte_length: number}>; completed_at?: string};
-  settlement_status: "not_started" | "pending" | "partial" | "settled" | "failed";
+  settlement_status: RealizeSettlementStatus;
   nft_media_ids?: string[];
 }
 
