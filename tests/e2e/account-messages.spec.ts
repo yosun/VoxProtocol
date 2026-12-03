@@ -100,6 +100,24 @@ test("live stream entry links stay on the current preview site", async ({page}) 
   }
 });
 
+test("account history describes delivered treasury-held allocations without claiming payout", async ({page}) => {
+  await seedAccounts(page);
+  await page.route("**/v1/**", (route) => {
+    const path = decodeURIComponent(new URL(route.request().url()).pathname);
+    const send = (body: unknown) => route.fulfill({contentType: "application/json", body: JSON.stringify(body)});
+    if (path === "/v1/humans") return send({registration: account.registration});
+    if (path === "/v1/realize/commissions") return send({items: [{commission: {commission_id: "commission:held", commissioner_id: account.registration.human_id, state: "COMPLETED", requested_generation_parameters: {concept: "Delivered work"}, updated_at: timestamp}, settlement_status: "allocated", fulfillment_result: {status: "completed", outputs: [{uri: "https://media.example.test/completed.mp4", media_type: "video/mp4"}]}}]});
+    return send({items: []});
+  });
+  await page.goto("/?account=true");
+  const card = page.getByRole("dialog", {name: "VOX human account"}).locator(".account-activity-card").filter({hasText: "Delivered work"});
+  await expect(card.getByText("completed", {exact: true})).toBeVisible();
+  await expect(card.getByText("Allocations recorded", {exact: true})).toBeVisible();
+  await expect(card.getByText("Some allocations are held in VOX's treasury and have not been paid to external recipients.")).toBeVisible();
+  await expect(card.getByText("Payment settled", {exact: true})).toHaveCount(0);
+  await expect(card.getByRole("link", {name: "Open result ↗"})).toHaveAttribute("href", "https://media.example.test/completed.mp4");
+});
+
 test("account history can claim older NFTs with the correct account and earlier checkout identity", async ({page}) => {
   await seedAccounts(page, true);
   const recipient = `0x${"2".repeat(40)}`;

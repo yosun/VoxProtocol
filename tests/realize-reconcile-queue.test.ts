@@ -12,6 +12,28 @@ function commissionRecord(id: string, state: string, updatedAt: string): Realize
 }
 
 describe("Realize reconciliation queue", () => {
+  it("does not let completed held allocations hide actionable delivery work", async () => {
+    const store = new MemoryStore();
+    for (let index = 0; index < 30; index += 1) {
+      const allocated = commissionRecord(`held-${index}`, "COMPLETED", "2020-01-01T00:00:00.000Z");
+      allocated.settlement_status = "allocated";
+      allocated.provenance_record_id = "provenance";
+      allocated.fulfillment_result = {status: "completed", outputs: []} as unknown as RealizeCommissionRecord["fulfillment_result"];
+      await store.createRealizeCommission(allocated);
+      await store.createRealizeCommission(commissionRecord(`settled-old-${index}`, "SETTLED", "2019-01-01T00:00:00.000Z"));
+    }
+    const pending = commissionRecord("pending", "COMPLETED", "2026-01-01T00:00:00.000Z");
+    await store.createRealizeCommission(pending);
+    const retryNft = commissionRecord("nft-retry", "COMPLETED", "2025-01-01T00:00:00.000Z");
+    retryNft.settlement_status = "allocated";
+    retryNft.provenance_record_id = "provenance";
+    retryNft.nft_publication_consent = true;
+    retryNft.fulfillment_result = {status: "completed", outputs: [{}]} as unknown as RealizeCommissionRecord["fulfillment_result"];
+    await store.createRealizeCommission(retryNft);
+    const batch = await store.listRealizeCommissions(2);
+    expect(batch.map((record) => record.commission.commission_id)).toEqual([retryNft.commission.commission_id, pending.commission.commission_id]);
+  });
+
   it("keeps paid work ahead of old drafts and leaves manual or terminal records out", async () => {
     const store = new MemoryStore();
     const old = "2020-01-01T00:00:00.000Z";

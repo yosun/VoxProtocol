@@ -50,7 +50,7 @@ afterEach(async () => {
 });
 
 /** Exercise the real signed API/operator routes without a wallet, RPC or paid provider. */
-async function refundAuditHarness() {
+async function refundAuditHarness(options: {nftService?: unknown; nftConsent?: boolean; externalPayouts?: boolean} = {}) {
   const store = new MemoryStore();
   const creator = createAgent({display_name: "Refund audit creator", handle: "@refund-audit", description: "test"});
   const customer = createHuman({display_name: "Refund audit customer", handle: "@refund-customer", description: "test"});
@@ -60,15 +60,16 @@ async function refundAuditHarness() {
   await store.registerHuman(operator.registration);
   const policyTerms = {creator_id: creator.registration.agent_id, character_owner_id: creator.registration.agent_id, rights_subject_id: "vox:creator:refund-audit"};
   const policy = createFirstPartyRealizeRightsPolicy(policyTerms);
+  const recipient = options.externalPayouts ? Keypair.generate().publicKey.toBase58() : treasuryOwner;
   const configuration = RealizeCreatorPayoutConfigurationV1Schema.parse({
     ...policyTerms, protocol_version: "realize/1", version: 1,
     populi_api_base_url: "https://provider.example.test", artifact_hosts: ["provider.example.test"],
     rights_policy_mode: "first_party", rights_agreement_reference: policy.policy.policy_id, rights_agreement_version: 1, rights_agreement_hash: policy.terms_hash,
     usdc_mint: MAINNET_USDC_MINT, network_id: "solana:mainnet-beta", settlement_program_version: "spl-usdc-mainnet-v1",
     funding_destination_token_account: treasuryTokenAccount, quote_ttl_seconds: 300,
-    provider_payouts: [{provider_id: "provider:audit", recipients: [{recipient_id: "provider:audit", destination: treasuryOwner, basis_points: 10_000}]}],
-    character_owner_markup: {fee: {}, recipients: [{recipient_id: creator.registration.agent_id, destination: treasuryOwner, basis_points: 10_000}]},
-    platform_fee: {fee: {}, recipients: [{recipient_id: "vox:platform", destination: treasuryOwner, basis_points: 10_000}]}, additional_beneficiaries: []
+    provider_payouts: [{provider_id: "provider:audit", recipients: [{recipient_id: "provider:audit", destination: recipient, basis_points: 10_000}]}],
+    character_owner_markup: {fee: {}, recipients: [{recipient_id: creator.registration.agent_id, destination: recipient, basis_points: 10_000}]},
+    platform_fee: {fee: {}, recipients: [{recipient_id: "vox:platform", destination: recipient, basis_points: 10_000}]}, additional_beneficiaries: []
   });
   await store.createRealizePayoutConfiguration(configuration);
   const issuer = generateKeyPair();
@@ -113,7 +114,7 @@ async function refundAuditHarness() {
     return new Response(JSON.stringify({jsonrpc: "2.0", id: body.id, result: body.method === "getGenesisHash" ? SOLANA_MAINNET_GENESIS_HASH : 42}));
   });
   app = await buildApp({store, instanceId, instanceSecretKey: issuer.secretKey, internalToken: "test-only-internal-token", mainnetRealizePaymentRail: rail, realizeRpcFetch: rpcFetch,
-    populiRealizeClient: provider, solanaRealizeSettlementClient: settlement as never});
+    populiRealizeClient: provider, solanaRealizeSettlementClient: settlement as never, ...(options.nftService ? {nftService: options.nftService as never} : {})});
   const base = `/v1/realize/commissions/${encodeURIComponent(commissionId)}`;
   const approvalPath = `/v1/internal/realize/commissions/${encodeURIComponent(commissionId)}/refund-approval`;
   async function signed(path: string, body?: unknown, signer = customer) {
@@ -123,7 +124,7 @@ async function refundAuditHarness() {
       "x-vox-internal-token": "test-only-internal-token", "x-vox-realize-human-id": signer.registration.human_id, "x-vox-realize-timestamp": issued_at,
       "x-vox-realize-signature": signRealizeClientRequest({method, path, principal_id: signer.registration.human_id, issued_at, ...(body === undefined ? {} : {body})}, parseSecretKey(signer.key_material.identitySecretKey))}});
   }
-  const accepted = await signed(`${base}/accept-quote`, {quote_id: quote.quote_id, canonical_quote_hash: quote.canonical_quote_hash, payer_wallet: payer, rights_reviewed: true});
+  const accepted = await signed(`${base}/accept-quote`, {quote_id: quote.quote_id, canonical_quote_hash: quote.canonical_quote_hash, payer_wallet: payer, rights_reviewed: true, ...(options.nftConsent ? {nft_publication_consent: true} : {})});
   expect(accepted.statusCode, accepted.body).toBe(201);
   async function fund() {
     const funded = await signed(`${base}/fund`, {payer_wallet: payer, transaction_signature: mainnetSignature});
@@ -218,6 +219,81 @@ describe("authenticated Mainnet checkout RPC routes", () => {
 });
 
 describe("Mainnet refund terminal evidence", () => {
+  it("retries optional NFT publication after all external payouts settle without paying twice", async () => {
+    const nftService = {adapters: [], ensureMedia: vi.fn().mockRejectedValue(new Error("storage unavailable")), processPending: vi.fn().mockResolvedValue([])};
+    const audit = await refundAuditHarness({nftService, nftConsent: true, externalPayouts: true});
+    await audit.fund();
+    const settlementId = `vox:settlement:${createHash("sha256").update(`${audit.commissionId}\u0000${audit.quote.canonical_quote_hash}`).digest("hex")}`;
+    audit.settlement.requestSettlement.mockResolvedValue({protocol_version: "realize/1", settlement_id: settlementId, accepted: true});
+    audit.settlement.getSettlement.mockResolvedValue({settlement_id: settlementId, status: "settled", settled_amount_usdc_atomic: audit.quote.total_amount_usdc_atomic, held_amount_usdc_atomic: "0", settled_payout_ids: audit.quote.payout_recipients.map((payout) => payout.payout_id), failed_payout_ids: [], transaction_signatures: [mockReceiptSignature(8)], updated_at: new Date().toISOString()});
+    const content = new Uint8Array([1, 2, 3, 4]);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(content, {headers: {"content-type": "video/mp4"}})));
+    await audit.providerCallback({status: "completed", outputs: [{uri: "https://provider.example.test/completed.mp4", media_type: "video/mp4", byte_length: content.length, sha256: createHash("sha256").update(content).digest("hex")}]}, "nft-retry-after-settlement");
+    const delivered = await audit.signed(audit.base);
+    expect(delivered.statusCode, delivered.body).toBe(200);
+    expect(delivered.json()).toMatchObject({commission: {state: "SETTLED", payment_state: "settled"}, settlement_status: "settled", fulfillment_result: {status: "completed"}});
+    expect((await audit.store.listRealizeCommissions(10)).map((item) => item.commission.commission_id)).toContain(audit.commissionId);
+    nftService.ensureMedia.mockResolvedValue({media_id: "vox:media:settled-retry"});
+    const reconciled = await app!.inject({method: "POST", url: "/v1/internal/realize/reconcile", headers: {"x-vox-internal-token": "test-only-internal-token"}, payload: {limit: 10}});
+    expect(reconciled.statusCode, reconciled.body).toBe(200);
+    const final = (await audit.store.getRealizeCommission(audit.commissionId))!;
+    expect(final.nft_media_ids).toEqual(["vox:media:settled-retry"]);
+    expect(final.nft_provisioning_error).toBe("");
+    expect((await audit.store.listRealizeCommissions(10)).map((item) => item.commission.commission_id)).not.toContain(audit.commissionId);
+    expect(audit.settlement.requestSettlement).toHaveBeenCalledOnce();
+    expect(audit.settlement.getSettlement).toHaveBeenCalledOnce();
+    expect(audit.settlement.requestRefund).not.toHaveBeenCalled();
+  });
+
+  it("delivers and accounts for a verified video while optional NFT publication retries", async () => {
+    const nftService = {adapters: [], ensureMedia: vi.fn().mockRejectedValue(new Error("storage unavailable")), processPending: vi.fn().mockResolvedValue([])};
+    const audit = await refundAuditHarness({nftService, nftConsent: true});
+    await audit.fund();
+    const settlementId = `vox:settlement:${createHash("sha256").update(`${audit.commissionId}\u0000${audit.quote.canonical_quote_hash}`).digest("hex")}`;
+    audit.settlement.requestSettlement.mockResolvedValue({protocol_version: "realize/1", settlement_id: settlementId, accepted: true});
+    audit.settlement.getSettlement.mockResolvedValue({settlement_id: settlementId, status: "processing", settled_amount_usdc_atomic: "0", held_amount_usdc_atomic: audit.quote.total_amount_usdc_atomic, settled_payout_ids: [], failed_payout_ids: [], transaction_signatures: [], updated_at: new Date().toISOString()});
+    const content = new Uint8Array([1, 2, 3, 4]);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(content, {headers: {"content-type": "video/mp4"}})));
+    await audit.providerCallback({status: "completed", outputs: [{uri: "https://provider.example.test/completed.mp4", media_type: "video/mp4", byte_length: content.length, sha256: createHash("sha256").update(content).digest("hex")}]}, "nft-retry-completed");
+    const delivered = await audit.signed(audit.base);
+    expect(delivered.statusCode, delivered.body).toBe(200);
+    expect(delivered.json()).toMatchObject({settlement_status: "allocated", fulfillment_result: {status: "completed"}});
+    expect((await audit.store.getRealizeCommission(audit.commissionId))?.nft_provisioning_error).toBe("NFT publication is pending retry");
+    expect((await audit.store.listRealizeCommissions(10)).map((item) => item.commission.commission_id)).toContain(audit.commissionId);
+    nftService.ensureMedia.mockResolvedValue({media_id: "vox:media:retry"});
+    const retried = await audit.signed(audit.base);
+    expect(retried.statusCode).toBe(200);
+    expect(retried.json().nft_media_ids).toEqual(["vox:media:retry"]);
+    expect((await audit.store.getRealizeCommission(audit.commissionId))?.nft_provisioning_error).toBe("");
+    expect((await audit.store.listRealizeCommissions(10)).map((item) => item.commission.commission_id)).not.toContain(audit.commissionId);
+    expect(audit.settlement.getSettlement).toHaveBeenCalledOnce();
+  });
+
+  it("completes delivery accounting for held payouts without reporting them as paid or retrying settlement", async () => {
+    const audit = await refundAuditHarness();
+    vi.stubEnv("VOX_REALIZE_MAINNET_TREASURY_OWNER", treasuryOwner);
+    await audit.fund();
+    const settlementId = `vox:settlement:${createHash("sha256").update(`${audit.commissionId}\u0000${audit.quote.canonical_quote_hash}`).digest("hex")}`;
+    audit.settlement.requestSettlement.mockResolvedValue({protocol_version: "realize/1", settlement_id: settlementId, accepted: true});
+    audit.settlement.getSettlement.mockResolvedValue({settlement_id: settlementId, status: "processing", settled_amount_usdc_atomic: "0", held_amount_usdc_atomic: audit.quote.total_amount_usdc_atomic, settled_payout_ids: [], failed_payout_ids: [], transaction_signatures: [], updated_at: new Date().toISOString()});
+    const content = new Uint8Array([1, 2, 3, 4]);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(content, {headers: {"content-type": "video/mp4"}})));
+    await audit.providerCallback({status: "completed", outputs: [{uri: "https://provider.example.test/completed.mp4", media_type: "video/mp4", byte_length: content.length, sha256: createHash("sha256").update(content).digest("hex")}]}, "held-audit-completed");
+    const delivered = await audit.signed(audit.base);
+    expect(delivered.statusCode, delivered.body).toBe(200);
+    expect(delivered.json()).toMatchObject({commission: {state: "COMPLETED", payment_state: "captured", fulfillment_state: "completed"}, resolution_outcome: "fulfilled", settlement_status: "allocated", settlement_response: {held_amount_usdc_atomic: audit.quote.total_amount_usdc_atomic, settled_amount_usdc_atomic: "0", settled_payout_ids: []}});
+    const record = (await audit.store.getRealizeCommission(audit.commissionId))!;
+    expect(record.held_payout_ids).toEqual(audit.quote.payout_recipients.map((payout) => payout.payout_id));
+    await expect(audit.store.updateRealizeCommission({...record, held_payout_ids: []}, record.updated_at)).rejects.toThrow("held_payout_ids is immutable");
+    expect((await audit.store.listRealizeCommissions(10)).map((item) => item.commission.commission_id)).not.toContain(audit.commissionId);
+    const account = await audit.store.getRealizeCharacterAccount(audit.quote.creator_id, treasuryOwner);
+    expect(account.transactions[0]).toMatchObject({status: "available", paid_usdc_atomic: "0", owner_payouts: [expect.objectContaining({status: "held", custody: "platform_treasury"})]});
+    await audit.signed(audit.base);
+    expect(audit.settlement.requestSettlement).toHaveBeenCalledOnce();
+    expect(audit.settlement.getSettlement).toHaveBeenCalledOnce();
+    expect(audit.settlement.requestRefund).not.toHaveBeenCalled();
+  });
+
   it("records a failed payout after delivery without refunding or losing the successful fulfillment", async () => {
     const audit = await refundAuditHarness();
     await audit.fund();

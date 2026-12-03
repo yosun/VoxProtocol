@@ -73,6 +73,37 @@ firestoreDescribe("Firestore emulator transactional integration", () => {
     await database.terminate();
   });
 
+  it("pages past allocated and settled commissions while preserving NFT retry work", async () => {
+    const store = newStore();
+    const prefix = `queue-${randomUUID()}`;
+    const refs = Array.from({length: 27}, (_, index) => database.collection("vox_realize_commissions").doc(`${prefix}-${index}`));
+    try {
+      const batch = database.batch();
+      for (let index = 0; index < refs.length; index += 1) {
+        const settledOld = index < 12;
+        const allocated = index >= 12 && index < 25;
+        const retryNft = index === 25;
+        batch.set(refs[index]!, {
+          commission: {commission_id: `${prefix}-${index}`, state: settledOld || retryNft ? "SETTLED" : "COMPLETED"},
+          settlement_status: settledOld || retryNft ? "settled" : allocated ? "allocated" : "pending",
+          ...(settledOld || allocated || retryNft ? {provenance_record_id: "provenance", fulfillment_result: {status: "completed", outputs: retryNft ? [{}] : []}} : {}),
+          ...(retryNft ? {nft_publication_consent: true} : {}),
+          created_at: settledOld || allocated ? "1900-01-01T00:00:00.000Z" : "1900-01-02T00:00:00.000Z",
+          updated_at: settledOld || allocated ? "1900-01-01T00:00:00.000Z" : "1900-01-02T00:00:00.000Z"
+        });
+      }
+      await batch.commit();
+      const result = await store.listRealizeCommissions(3);
+      expect(result.map((record) => record.commission.commission_id)).toContain(`${prefix}-25`);
+      expect(result.map((record) => record.commission.commission_id)).toContain(`${prefix}-26`);
+      expect(result.some((record) => record.commission.commission_id.startsWith(prefix) && record.settlement_status === "allocated")).toBe(false);
+    } finally {
+      const cleanup = database.batch();
+      for (const ref of refs) cleanup.delete(ref);
+      await cleanup.commit();
+    }
+  });
+
   it("reserves DM sender/client IDs globally, checks legacy records, and pages equal-time history", async () => {
     const first = newStore(); const second = newStore();
     const timestamp = now();

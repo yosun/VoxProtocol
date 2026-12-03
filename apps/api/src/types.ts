@@ -450,8 +450,10 @@ export interface RealizeCommissionRecord {
   fulfillment_deadline_at?: string;
   provider_poll_not_before?: string;
   settlement_instruction?: SettlementInstructionV1;
-  settlement_status: "not_started" | "pending" | "partial" | "settled" | "failed";
+  settlement_status: "not_started" | "pending" | "partial" | "allocated" | "settled" | "failed";
   settlement_response?: RealizeSettlementResponseV1;
+  /** Quote-pinned treasury liabilities acknowledged without an external payout. */
+  held_payout_ids?: string[];
   refund_response?: RealizeRefundResponseV1;
   resolution_outcome?: "fulfilled" | "refunded" | "manual_review";
   resolution_reason?: string;
@@ -462,6 +464,7 @@ export interface RealizeCommissionRecord {
   failure_reason?: string;
   provenance_record_id?: string;
   nft_media_ids?: string[];
+  nft_provisioning_error?: string;
   created_at: string;
   updated_at: string;
 }

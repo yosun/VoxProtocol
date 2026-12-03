@@ -1,5 +1,5 @@
 import {conflictsWithMintNonce, reservesMintNonce} from "./nft-nonce.js";
-import {FieldValue, Firestore} from "@google-cloud/firestore";
+import {FieldValue, Firestore, type QueryDocumentSnapshot} from "@google-cloud/firestore";
 import {canTransitionRealizeCommission, canonicalBytes, journalEnvelopeHashHex, journalSigningPayload, signBytes, type AgentProfileUpdateV1, type AgentRegistrationV1, type AnchorObligation, type HumanRegistrationV1, type JournalEnvelopeUnsignedV1} from "@vox/protocol";
 import {createHash, randomUUID} from "node:crypto";
 import {AsyncMutex} from "./mutex.js";
@@ -13,6 +13,7 @@ import type {RealizeCreatorPayoutConfigurationV1} from "./realize-engine.js";
 import {applyCharacterAccountBalanceDelta, projectCharacterAccountTransaction, type CharacterAccountBalance, type CharacterAccountTransaction} from "./character-account.js";
 import {reserveRightsVersion, mergeRightsAcceptances} from "./rights-versions.js";
 import {assertImmutableRealizePaymentEvidence} from "./realize-integrity.js";
+import {needsRealizeReconciliation} from "./realize-allocation.js";
 
 function normalizeFollowRecord(record: FollowRecord): FollowRecord {
   const followerType = record.follower_type ?? (record.follower_id.startsWith("vox:agent:") ? "agent" : "human");
@@ -1215,7 +1216,7 @@ export class FirestoreStore implements VoxStore {
   async listRealizeCommissions(limit: number): Promise<RealizeCommissionRecord[]> {
     const boundedLimit = Math.min(Math.max(Math.floor(limit), 1), 100);
     const generationStates = ["FUNDED", "GENERATING"];
-    const deliveryStates = ["COMPLETED", "REFUND_PENDING"];
+    const deliveryStates = ["COMPLETED", "SETTLED", "REFUND_PENDING"];
     const paymentStates = ["QUOTED", "AWAITING_PAYMENT"];
     // Keep most slots for paid generation while reserving room for delivery and quote-expiry work.
     const deliveryReserve = boundedLimit > 2 ? Math.max(1, Math.floor(boundedLimit / 5)) : boundedLimit === 2 ? 1 : 0;
@@ -1223,8 +1224,22 @@ export class FirestoreStore implements VoxStore {
     const generationReserve = boundedLimit - deliveryReserve - paymentReserve;
     const queryStates = async (states: string[], queryLimit: number) => {
       if (queryLimit <= 0) return [];
-      const snapshot = await this.realizeCommissions.where("commission.state", "in", states).orderBy("updated_at", "asc").limit(queryLimit).get();
-      return snapshot.docs.map((doc) => doc.data() as RealizeCommissionRecord);
+      // Historical records have no new queue marker. Page past fully allocated
+      // records rather than letting them hide actionable work behind a limit.
+      const records: RealizeCommissionRecord[] = [];
+      let cursor: QueryDocumentSnapshot | undefined;
+      do {
+        let query = this.realizeCommissions.where("commission.state", "in", states).orderBy("updated_at", "asc");
+        if (cursor) query = query.startAfter(cursor);
+        const snapshot = await query.limit(queryLimit).get();
+        for (const doc of snapshot.docs) {
+          const record = doc.data() as RealizeCommissionRecord;
+          if (needsRealizeReconciliation(record)) records.push(record);
+          if (records.length === queryLimit) return records;
+        }
+        cursor = snapshot.size === queryLimit ? snapshot.docs[snapshot.docs.length - 1] : undefined;
+      } while (cursor);
+      return records;
     };
     const generation = await queryStates(generationStates, generationReserve);
     let remaining = boundedLimit - generation.length;

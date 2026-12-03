@@ -2,6 +2,7 @@ import React, {useCallback, useEffect, useMemo, useRef, useState} from "react";
 import {videoBriefPrompt, base64UrlToBytes, canonicalBytes, computeFirstPartyRealizeRightsPolicyHash, computeRevenueRightsAgreementHash, concatBytes, REALIZE_COMMISSIONER_ROLE_PARTY_ID, ProvenanceRecordV1Schema, RealizeQuoteV1Schema, verifyBytes, verifyRealizeQuoteSignature, utf8} from "@vox/protocol";
 import {useConnectedWallet, useWalletStatus, useWallets} from "@solana/kit-plugin-wallet/react";
 import {ApiError, api, type AgentRecord, type PostRecord, type RealizeCapabilities, type RealizeCommissionStatus, type RealizeFunding, type RealizeProvenance, type RealizeQuote, type RealizeRightsAgreement} from "./api.js";
+import {heldAllocationExplanation, settlementLabel} from "./realize-status.js";
 import {getCheckoutRecoveryIdentity, getRealizeIdentity, signRealizeRequest, type RealizeIdentity} from "./realize-identity.js";
 import {getHumanAccountIdentity} from "./human-account.js";
 import {checkSolanaTransaction, directFundingAuthorization, PaymentQuoteExpiredError, recoverUsdcPayment, sendRealizeEscrowPayment, sendRealizeEscrowRefund, sendUsdcPayment, walletRejected, type UsdcPaymentAttempt} from "./solana-payment.js";
@@ -513,13 +514,13 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
   }, [savedCheckout, creatorId, options, commissionStatus, restoringCommission, pendingSignature, pendingPaymentAttempt, pendingRefundSignature, quoteExpired]);
 
   useEffect(() => {
-    if (!identity || !commissionId || !commissionStatus || ["SETTLED", "REFUNDED", "EXPIRED"].includes(commissionStatus.commission.state)) return;
+    if (!identity || !commissionId || !commissionStatus || ["SETTLED", "REFUNDED", "EXPIRED"].includes(commissionStatus.commission.state) || (commissionStatus.commission.state === "COMPLETED" && commissionStatus.settlement_status === "allocated")) return;
     let active = true;
     const timer = window.setInterval(() => {
       void refreshStatus(commissionId, identity).catch((reason: unknown) => { if (active) setTrackingError(checkoutError(reason)); });
     }, 3_000);
     return () => { active = false; window.clearInterval(timer); };
-  }, [identity, commissionId, commissionStatus?.commission.state, refreshStatus]);
+  }, [identity, commissionId, commissionStatus?.commission.state, commissionStatus?.settlement_status, refreshStatus]);
 
   function invalidateQuote(): void {
     if (paymentPending) return;
@@ -1001,7 +1002,7 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
       {walletChainMismatch && <p className="network-warning" role="alert">Switch your connected wallet to Solana {networkName} to continue.</p>}
       {payerWalletMismatch && <p className="network-warning" role="alert">Reconnect the payer wallet for this quote: <code>{funding?.payer_wallet}</code>.</p>}
       {mainnetRealizeDisabled && <p className="network-warning" role="alert">Mainnet checkout is not available in this web build.</p>}
-      {quoteAccepted && <div className="checkout-status-grid"><div><span>Payment</span><strong>{paymentLabel(commissionStatus?.commission.payment_state, !!pendingSignature || !!pendingPaymentAttempt, paymentProgress)}</strong></div><div><span>Generation</span><strong>{generationLabel(commissionStatus?.commission.fulfillment_state)}</strong></div><div><span>Settlement</span><strong>{commissionStatus?.settlement_status ?? "Not started"}</strong></div></div>}
+      {quoteAccepted && <div className="checkout-status-grid"><div><span>Payment</span><strong>{paymentLabel(commissionStatus?.commission.payment_state, !!pendingSignature || !!pendingPaymentAttempt, paymentProgress)}</strong></div><div><span>Generation</span><strong>{generationLabel(commissionStatus?.commission.fulfillment_state)}</strong></div><div><span>Settlement</span><strong>{settlementLabel(commissionStatus?.settlement_status)}</strong></div></div>}
       {quoteAccepted && funding && <div className="payer-wallet-summary" aria-label="Payer wallet"><span>Paying from</span><code title={funding.payer_wallet}>{funding.payer_wallet}</code></div>}
       {!quoteAccepted && <button type="button" className="primary-button wide" onClick={() => { if (!connected) setWalletDialogOpen(true); else void acceptQuote(); }} disabled={!connected ? busy || restoringCommission : !canAcceptQuote || !attributionReady}>{busy ? "Preparing checkout…" : !connected ? "Connect wallet" : !rightsReviewed ? "Accept terms to continue" : "Continue to payment"}</button>}
       {!quoteAccepted && <p className="quote-button-hint">You’ll confirm the amount in your wallet.</p>}
@@ -1018,7 +1019,8 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
 
     {commissionStatus && quoteAccepted && <section className="checkout-section realization-tracking" aria-labelledby="realize-tracking-heading">
       <div className="checkout-section-heading"><span>05</span><div><p className="eyebrow">Commission tracking</p><h3 id="realize-tracking-heading">{commissionTrackingLabel(commissionStatus, !!pendingSignature || !!pendingPaymentAttempt)}</h3></div></div>
-      <div className="checkout-status-grid tracking-statuses"><div><span>Payment</span><strong>{paymentLabel(commissionStatus.commission.payment_state, !!pendingSignature || !!pendingPaymentAttempt, paymentProgress)}</strong></div><div><span>Generation</span><strong>{generationLabel(commissionStatus.commission.fulfillment_state)}</strong></div><div><span>Settlement</span><strong>{commissionStatus.settlement_status.replaceAll("_", " ")}</strong></div></div>
+      <div className="checkout-status-grid tracking-statuses"><div><span>Payment</span><strong>{paymentLabel(commissionStatus.commission.payment_state, !!pendingSignature || !!pendingPaymentAttempt, paymentProgress)}</strong></div><div><span>Generation</span><strong>{generationLabel(commissionStatus.commission.fulfillment_state)}</strong></div><div><span>Settlement</span><strong>{settlementLabel(commissionStatus.settlement_status)}</strong></div></div>
+      {commissionStatus.settlement_status === "allocated" && <p className="tiny muted">{heldAllocationExplanation}</p>}
       {trackingError && <p className="tiny muted" role="status">Status refresh delayed: {trackingError}. Reopen this checkout to continue tracking.</p>}
       {isGenerationInProgress(commissionStatus) && <div className="generation-progress"><span className="spinner" /><div><strong>{commissionStatus.commission.fulfillment_state === "queued" ? "In the generation queue" : "The creator is generating your work"}</strong><span>This commission refreshes automatically.</span></div></div>}
       {commissionStatus.failure_reason && <p className="error-box">{commissionStatus.failure_reason}</p>}

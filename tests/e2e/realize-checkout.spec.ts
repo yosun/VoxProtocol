@@ -69,6 +69,8 @@ type MockState = {
   signatureError?: string;
   checkpointBeforeBroadcast?: Record<string, any>;
   rpcRelayCalls?: number;
+  settlementMode?: "allocated" | "partial";
+  statusReads?: number;
 };
 
 function tokenAccountData(mint: PublicKey, owner: PublicKey, amount: bigint): string {
@@ -343,19 +345,20 @@ async function installMocks(page: Page, sourceBalance = PAYER_USDC, rejectFundin
       state.fundCalls.push(body);
       if (state.rejectFunding) return json(route, {error: "The mock verifier has not finalized the escrow payment.", code: "payment_pending"}, 409);
       state.funded = true;
-      state.commission = makeCommission(state.commission ?? {}, {state: "SETTLED", payment_state: "settled", fulfillment_state: "completed", quote_id: state.quote?.quote_id, accepted_quote_hash: state.quote?.canonical_quote_hash, payment_intent_id: "payment-intent:e2e"});
+      state.commission = makeCommission(state.commission ?? {}, {state: state.settlementMode ? "COMPLETED" : "SETTLED", payment_state: state.settlementMode ? "captured" : "settled", fulfillment_state: "completed", quote_id: state.quote?.quote_id, accepted_quote_hash: state.quote?.canonical_quote_hash, payment_intent_id: "payment-intent:e2e"});
       return json(route, state.commission);
     }
     if (request.method() === "GET" && path === `/v1/realize/commissions/${COMMISSION_ID}`) {
       if (!state.commission) return json(route, {error: "missing", code: "not_found"}, 404);
+      state.statusReads = (state.statusReads ?? 0) + 1;
       return json(route, {
         commission: state.commission,
         quote: state.quote,
         payment_intent: state.funding ? {payment_intent_id: "payment-intent:e2e", amount_usdc_atomic: TOTAL_USDC, expires_at: new Date(Date.now() + 5 * 60_000).toISOString(), status: state.funded ? "settled" : "pending"} : undefined,
         funding: state.funding,
         fulfillment_result: state.funded ? {status: "completed", outputs: [{uri: "https://populi.example.test/v1/realize/artifacts?fulfillment_request_id=vox%3Afulfillment%3Ae2e&output_index=0", page_url: "https://populi.example.test/bob/e2e-render", sha256: "a".repeat(64), media_type: "video/mp4", byte_length: 1_024}], completed_at: new Date().toISOString()} : undefined,
-        settlement_status: state.funded ? "settled" : "pending",
-        settlement_response: state.funded ? {status: "settled", transaction_signatures: [new PublicKey(new Uint8Array(32).fill(9)).toBase58()]} : undefined,
+        settlement_status: state.funded ? state.settlementMode ?? "settled" : "pending",
+        settlement_response: state.funded ? state.settlementMode ? {status: state.settlementMode === "allocated" ? "processing" : "partial", transaction_signatures: [], held_amount_usdc_atomic: state.settlementMode === "allocated" ? TOTAL_USDC : "700000"} : {status: "settled", transaction_signatures: [new PublicKey(new Uint8Array(32).fill(9)).toBase58()]} : undefined,
         ...(state.funded && state.nftMediaIds ? {nft_media_ids: state.nftMediaIds} : {}),
         provenance_record_id: state.funded ? PROVENANCE_ID : undefined
       });
@@ -690,6 +693,37 @@ test("commissioner reviews rights, pays from the backend quote, and sees mocked 
   expect(transfer!.data[0]).toBe(12); // SPL Token TransferChecked.
   expect(transfer!.data.readBigUInt64LE(1).toString()).toBe(TOTAL_USDC);
   expect(transaction.instructions.some((instruction) => instruction.programId.toBase58() === "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr" && instruction.data.toString("utf8") === state.funding!.payment_reference)).toBe(true);
+});
+
+for (const settlementMode of ["allocated", "partial"] as const) test(`delivered ${settlementMode} order reports its payout status accurately`, async ({page}) => {
+  const state = await installMocks(page);
+  state.settlementMode = settlementMode;
+  await createWallet(page);
+  await page.goto("/");
+  await page.getByRole("button", {name: "Realize by post"}).click();
+  const dialog = page.getByRole("dialog", {name: "Realize commission checkout"});
+  await dialog.getByRole("button", {name: "Get my price"}).click();
+  await dialog.getByRole("checkbox", {name: "I agree to the usage terms and this price."}).check();
+  await dialog.getByRole("button", {name: "Connect VOX Test Wallet"}).click();
+  await dialog.getByRole("button", {name: "Continue to payment"}).click();
+  await dialog.getByRole("button", {name: "Pay 1.00 USDC"}).click();
+
+  await expect(dialog.getByText("Your creation is ready", {exact: true})).toBeVisible();
+  await expect(dialog.locator("video[aria-label='Completed commissioned creation']")).toBeVisible();
+  await expect(dialog.getByText("Verified by VOX.gold")).toHaveCount(2);
+  await expect(dialog.getByRole("link", {name: /View verified settlement transaction/})).toHaveCount(0);
+  const reads = state.statusReads ?? 0;
+  if (settlementMode === "allocated") {
+    await expect(dialog.getByText("Allocations recorded", {exact: true})).toHaveCount(2);
+    await expect(dialog.getByText("Some allocations are held in VOX's treasury and have not been paid to external recipients.")).toBeVisible();
+    await expect(dialog.getByText("Your creation is ready and settled")).toHaveCount(0);
+    await page.waitForTimeout(3_500);
+    expect(state.statusReads).toBe(reads);
+  } else {
+    await expect(dialog.getByText("partial", {exact: true})).toHaveCount(2);
+    await expect(dialog.getByText("Allocations recorded", {exact: true})).toHaveCount(0);
+    await expect.poll(() => state.statusReads ?? 0, {timeout: 5_000}).toBeGreaterThan(reads);
+  }
 });
 
 test("Mainnet payment uses authenticated checkout RPC even when public browser RPC returns 403", async ({page}) => {
