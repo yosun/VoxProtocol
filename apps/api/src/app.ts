@@ -114,6 +114,7 @@ import {
   FIRST_PARTY_RIGHTS_REFERENCE_PREFIX,
   createFirstPartyRealizeRightsPolicy,
   buildRealizeQuote,
+  RealizeQuoteWindowUnavailableError,
   createRealizeSettlementInstruction,
   generationParametersHash,
   newRealizeId,
@@ -2800,7 +2801,8 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     try { providerPrice = validateProviderPrice({providerQuote: rawProviderPrice, request: providerRequest, capabilities, now: requestedAt}); }
     catch { throw new HttpError(502, "provider_invalid_response", "Populi returned a stale or mismatched provider price"); }
     const issuedAt = new Date().toISOString();
-    const quote = buildRealizeQuote({
+    let quote;
+    try { quote = buildRealizeQuote({
       configuration,
       commissionId: body.commission_id,
       pricingRequestId: body.request_id,
@@ -2815,7 +2817,10 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
       issuerKeyId: realizeIssuerKeyId(context),
       issuerPublicKey: context.instancePublicKey,
       issuerSecretKey: context.instanceSecretKey
-    });
+    }); } catch (error) {
+      if (error instanceof RealizeQuoteWindowUnavailableError) throw new HttpError(503, "price_unavailable", "creator provider price is temporarily unavailable; request a fresh quote");
+      throw error;
+    }
     let storedQuote;
     try { storedQuote = await context.store.createRealizeQuote(quote); }
     catch (error) { throw new HttpError(409, "pricing_request_conflict", errorMessage(error)); }

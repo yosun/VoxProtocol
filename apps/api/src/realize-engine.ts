@@ -44,6 +44,11 @@ const positiveAtomic = atomic.refine((value) => BigInt(value) > 0n);
 
 export const REALIZE_ROUNDING_POLICY = "half_up_percent;largest_remainder_remainder_desc_recipient_id_asc" as const;
 export const REALIZE_MAX_PROVIDER_PRICE_AGE_SECONDS = 300;
+// Allow time after the customer's payment deadline for finality and provider submission.
+const MAINNET_PROVIDER_HANDOFF_BUFFER_MS = 90_000;
+const MAINNET_MIN_CUSTOMER_QUOTE_WINDOW_MS = 30_000;
+
+export class RealizeQuoteWindowUnavailableError extends Error {}
 
 function compareCanonicalIds(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
@@ -452,7 +457,11 @@ export function buildRealizeQuote(input: {
   total = providerBase + ownerAmount + platformAmount + additional.reduce((sum, beneficiary) => sum + beneficiary.amount, 0n);
   const issuedAtMs = Date.parse(input.issuedAt);
   const providerExpiry = Date.parse(input.providerPrice.expires_at);
-  const expiresAtMs = Math.min(issuedAtMs + configuration.quote_ttl_seconds * 1_000, providerExpiry);
+  const isMainnet = configuration.network_id === "solana:mainnet-beta";
+  const expiresAtMs = Math.min(issuedAtMs + configuration.quote_ttl_seconds * 1_000, providerExpiry - (isMainnet ? MAINNET_PROVIDER_HANDOFF_BUFFER_MS : 0));
+  if (isMainnet && (!Number.isFinite(issuedAtMs) || !Number.isFinite(expiresAtMs) || expiresAtMs - issuedAtMs < MAINNET_MIN_CUSTOMER_QUOTE_WINDOW_MS)) {
+    throw new RealizeQuoteWindowUnavailableError("Provider price expires too soon to issue a Mainnet quote");
+  }
   if (!Number.isFinite(issuedAtMs) || expiresAtMs <= issuedAtMs) throw new Error("Provider price expires too soon to issue a quote");
 
   const recipients: Array<{payout_id: string; recipient_id: string; role: "generation_provider" | "character_owner" | "platform" | "commissioner" | "referrer" | "sponsor" | "additional_beneficiary"; amount_usdc_atomic: string; destination: string}> = [];
