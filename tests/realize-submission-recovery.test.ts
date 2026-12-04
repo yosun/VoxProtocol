@@ -13,7 +13,7 @@ let app: Awaited<ReturnType<typeof buildApp>> | undefined;
 afterEach(async () => { await app?.close(); app = undefined; vi.unstubAllEnvs(); vi.restoreAllMocks(); });
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 
-async function setup(expired = false) {
+async function setup(expired = false, handoff = false, mutate?: (record: RealizeCommissionRecord) => void) {
   const store = new MemoryStore();
   const creator = createAgent({display_name: "Submission recovery", handle: "submission-recovery", description: "Synthetic first-party creator"});
   await store.registerAgent(creator.registration);
@@ -32,9 +32,9 @@ async function setup(expired = false) {
     character_owner_markup: {fee: {}, recipients: [{recipient_id: creator.registration.agent_id, destination: wallet, basis_points: 10_000}]}, platform_fee: {fee: {}, recipients: [{recipient_id: "vox:platform", destination: wallet, basis_points: 10_000}]}, additional_beneficiaries: []
   });
   await store.createRealizePayoutConfiguration(configuration);
-  const issuedAt = new Date(Date.now() - (expired ? 600_000 : 1_000)).toISOString();
-  const fundedAt = new Date(Date.parse(issuedAt) + 100).toISOString();
-  const createdAt = new Date(Date.parse(issuedAt) + 200).toISOString();
+  const issuedAt = new Date(Date.now() - (handoff ? 520_000 : expired ? 600_000 : 1_000)).toISOString();
+  const fundedAt = new Date(handoff ? Date.now() - 7_000 : Date.parse(issuedAt) + 100).toISOString();
+  const createdAt = new Date(handoff ? Date.now() - 5_000 : Date.parse(issuedAt) + 200).toISOString();
   const parameters = {concept: "Synthetic submission recovery", duration_seconds: 6};
   const commissionId = "vox:commission:submission-recovery";
   const quote = buildRealizeQuote({configuration, commissionId, pricingRequestId: "pricing:submission", pricingRequestHash: "b".repeat(64), capabilityId: "video:short-form", generationProviderId: "provider:video:example", generationParameters: parameters, outputMediaTypes: ["video/mp4"], issuedAt,
@@ -52,8 +52,11 @@ async function setup(expired = false) {
     commission: {protocol_version: "realize/1", commission_id: commissionId, commissioner_id: "human:submission-test", creator_id: creator.registration.agent_id, capability_id: "video:short-form", requested_generation_parameters: parameters, rights_agreement_reference: configuration.rights_agreement_reference, state: "GENERATING", payment_state: "captured", fulfillment_state: "queued", quote_id: quote.quote_id, accepted_quote_hash: quote.canonical_quote_hash, payment_intent_id: intentId, fulfillment_request_id: requestId, created_at: issuedAt, updated_at: now},
     payment_intent: {protocol_version: "realize/1", payment_intent_id: intentId, commission_id: commissionId, quote_id: quote.quote_id, accepted_quote_hash: quote.canonical_quote_hash, payer_id: "human:submission-test", amount_usdc_atomic: quote.total_amount_usdc_atomic, asset: "USDC", network_id: quote.network_id!, status: "captured", idempotency_key: intentId, expires_at: quote.expires_at, created_at: issuedAt},
     direct_funding: {mode: "direct", custody_model: "backend_managed", network_id: "solana:mainnet-beta", usdc_mint: MAINNET_USDC_MINT, destination_token_account: wallet, destination_owner: wallet, amount_usdc_atomic: quote.total_amount_usdc_atomic, payment_reference: paymentReference, payer_wallet: wallet, commission_id: commissionId, quote_id: quote.quote_id, accepted_quote_hash: quote.canonical_quote_hash, expires_at: quote.expires_at},
-    payer_wallet: wallet, rights_reviewed_at: issuedAt, funding_signature: fundingSignature, funding_network_id: quote.network_id!, funding_verified_at: fundedAt, funded_at: fundedAt, fulfillment_request: request, fulfillment_deadline_at: new Date(Date.now() + 600_000).toISOString(), settlement_status: "not_started", created_at: issuedAt, updated_at: now
+    payer_wallet: wallet, rights_reviewed_at: issuedAt, funding_signature: fundingSignature, funding_network_id: quote.network_id!, funding_verified_at: fundedAt, funded_at: fundedAt,
+    ...(handoff ? {funding_timing_status: "within_quote_window" as const, funding_block_time: Math.floor((Date.parse(quote.expires_at) - 30_000) / 1_000), provider_submission_window: {quote_id: quote.quote_id, quote_hash: quote.canonical_quote_hash, provider_quote_id: quote.provider_price_quote_id!, provider_price_quote_hash: quote.provider_price_quote_hash!, expires_at: new Date(Date.parse(issuedAt) + 600_000).toISOString()}} : {}),
+    fulfillment_request: request, fulfillment_deadline_at: new Date(Date.now() + 600_000).toISOString(), settlement_status: "not_started", created_at: issuedAt, updated_at: now
   };
+  mutate?.(record);
   await store.createRealizeCommission(record);
   const result: FulfillmentResultV1 = {protocol_version: "realize/1", fulfillment_request_id: requestId, commission_id: commissionId, generation_provider_id: quote.generation_provider_id, status: "queued", outputs: []};
   const jobs = new Map<string, FulfillmentResultV1>();
@@ -87,6 +90,60 @@ describe("durable provider submission recovery", () => {
     expect(test.requestFulfillment).toHaveBeenCalledExactlyOnceWith(expect.anything(), test.request);
     expect(test.jobs.size).toBe(1);
     expect(await test.latest()).toMatchObject({fulfillment_request: test.request, fulfillment_result: test.result, fulfillment_submission_recovery_attempts: 1, commission: {payment_state: "captured", state: "GENERATING"}});
+  });
+
+  it("retries the exact missing submission after customer expiry within the trusted provider window", async () => {
+    const test = await setup(false, true);
+    expect(Date.parse(test.quote.expires_at)).toBeLessThan(Date.now());
+    expect(Date.parse(test.record.funded_at!)).toBeGreaterThan(Date.parse(test.quote.expires_at));
+    expect(test.record.funding_block_time! * 1_000 + 999).toBeLessThan(Date.parse(test.quote.expires_at));
+    expect(Date.parse(test.request.created_at)).toBeGreaterThan(Date.parse(test.quote.expires_at));
+    await test.run();
+    expect(test.requestFulfillment).toHaveBeenCalledExactlyOnceWith(expect.anything(), test.request);
+    expect((await test.latest())?.fulfillment_result).toEqual(test.result);
+    const current = (await test.latest())!;
+    await expect(test.store.updateRealizeCommission({...current, provider_submission_window: {...current.provider_submission_window!, expires_at: new Date(Date.now() + 1_000_000).toISOString()}}, current.updated_at)).rejects.toThrow("Realize provider_submission_window is immutable");
+  });
+
+  it("recovers a lost first POST after timely payment using the same persisted request", async () => {
+    const test = await setup(false, true, (record) => {
+      const {fulfillment_request_id: _requestId, ...commission} = record.commission;
+      record.commission = {...commission, state: "FUNDED", fulfillment_state: "not_started"};
+      delete record.fulfillment_request;
+      delete record.fulfillment_deadline_at;
+    });
+    test.requestFulfillment.mockRejectedValueOnce(new Error("connection lost before provider accepted the first POST"));
+    await test.run();
+    const persisted = (await test.latest())?.fulfillment_request;
+    expect(persisted).toBeDefined();
+    expect(Date.parse(persisted!.created_at)).toBeGreaterThan(Date.parse(test.quote.expires_at));
+    await test.permitPoll();
+    await test.run();
+    expect(test.requestFulfillment).toHaveBeenCalledTimes(2);
+    expect(test.requestFulfillment).toHaveBeenNthCalledWith(1, expect.anything(), persisted);
+    expect(test.requestFulfillment).toHaveBeenNthCalledWith(2, expect.anything(), persisted);
+    expect(test.jobs.size).toBe(1);
+  });
+
+  it("does not retry at or after provider expiry, even with timely captured payment", async () => {
+    vi.useFakeTimers({toFake: ["Date"]});
+    try {
+      const test = await setup(false, true);
+      vi.setSystemTime(new Date(test.record.provider_submission_window!.expires_at));
+      await test.run();
+      expect(test.requestFulfillment).not.toHaveBeenCalled();
+      expect((await test.latest())?.resolution_reason).toBe("provider_submission_window_expired");
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(["quote_id", "quote_hash", "provider_quote_id", "provider_price_quote_hash", "funding_timing_status"] as const)("falls back to the customer deadline when %s evidence is invalid", async (field) => {
+    const test = await setup(false, true, (record) => {
+      if (field === "funding_timing_status") record.funding_timing_status = "unavailable";
+      else record.provider_submission_window = {...record.provider_submission_window!, [field]: "mismatch"};
+    });
+    await test.run();
+    expect(test.requestFulfillment).not.toHaveBeenCalled();
+    expect((await test.latest())?.resolution_reason).toBe("provider_submission_window_expired");
   });
 
   it("finds an existing provider job after a lost initial response without another POST", async () => {
@@ -136,6 +193,9 @@ describe("durable provider submission recovery", () => {
     expect(await test.latest()).toMatchObject({commission: {state: "MANUAL_REVIEW", payment_state: "captured"}, resolution_reason: "provider_submission_window_expired"});
     expect((await test.latest())?.failure_evidence).toBeUndefined();
     expect((await test.latest())?.refund_response).toBeUndefined();
+    const current = (await test.latest())!;
+    const window = {quote_id: test.quote.quote_id, quote_hash: test.quote.canonical_quote_hash, provider_quote_id: test.quote.provider_price_quote_id!, provider_price_quote_hash: test.quote.provider_price_quote_hash!, expires_at: new Date(Date.now() + 600_000).toISOString()};
+    await expect(test.store.updateRealizeCommission({...current, provider_submission_window: window}, current.updated_at)).rejects.toThrow("Realize provider submission window can only be recorded with the original quote");
   });
 
   it.each(["REFUND_PENDING", "COMPLETED"] as const)("does not submit after a concurrent %s transition", async (state) => {

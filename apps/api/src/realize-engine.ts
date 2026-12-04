@@ -45,7 +45,7 @@ const positiveAtomic = atomic.refine((value) => BigInt(value) > 0n);
 export const REALIZE_ROUNDING_POLICY = "half_up_percent;largest_remainder_remainder_desc_recipient_id_asc" as const;
 export const REALIZE_MAX_PROVIDER_PRICE_AGE_SECONDS = 300;
 // Allow time after the customer's payment deadline for finality and provider submission.
-const MAINNET_PROVIDER_HANDOFF_BUFFER_MS = 90_000;
+export const MAINNET_PROVIDER_HANDOFF_BUFFER_MS = 90_000;
 const MAINNET_MIN_CUSTOMER_QUOTE_WINDOW_MS = 30_000;
 
 export class RealizeQuoteWindowUnavailableError extends Error {}

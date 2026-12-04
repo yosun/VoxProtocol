@@ -441,6 +441,8 @@ export interface RealizeCommissionRecord {
   funding_block_time?: number;
   funding_timing_status?: "within_quote_window" | "after_quote_expiry" | "ambiguous_at_expiry" | "unavailable";
   funded_at?: string;
+  /** Private, immutable reservation evidence captured when the customer quote is issued. */
+  provider_submission_window?: {quote_id: string; quote_hash: string; provider_quote_id: string; provider_price_quote_hash: string; expires_at: string};
   fulfillment_request?: ProviderFulfillmentRequestV1;
   /** Exact-body retries after a typed missing-job lookup; never a new billable attempt. */
   fulfillment_submission_recovery_attempts?: number;
