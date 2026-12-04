@@ -414,6 +414,7 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
           saveCheckout(checkout);
           setPendingSignature(undefined);
           setPendingPaymentAttempt(undefined);
+          setError("");
         }
       } catch { /* A newer attempt or unavailable durable storage must not be erased. */ }
     }
@@ -791,14 +792,22 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
       // A wallet response is only a submitted transaction. The authenticated API
       // independently verifies finalized chain state before payment becomes captured.
       setPaymentProgress("vox_verification");
-      if (fundingHandoff && await fundingHandoff === "accepted") {
-        try {
-          const updated = await refreshStatus(commissionId, identity);
-          if (paymentWasReceived(updated.commission.payment_state)) {
-            await resolveFinancial("captured", attemptId, sent.signature);
+      if (fundingHandoff) {
+        const result = await fundingHandoff;
+        if (result === "accepted" || result === "pending") {
+          try {
+            const updated = await refreshStatus(commissionId, identity);
+            if (paymentWasReceived(updated.commission.payment_state)) {
+              await resolveFinancial("captured", attemptId, sent.signature);
+              return;
+            }
+          } catch { /* The original receipt is still saved for recovery. */ }
+          if (result === "pending") {
+            setPendingSignature(sent.signature);
+            setError("VOX.gold is still verifying the saved payment. Do not pay again.");
             return;
           }
-        } catch { /* Retry the same signature below if the status read failed. */ }
+        }
       }
       await submitFunding(sent.signature, attemptId);
     } catch (reason) {
