@@ -588,10 +588,14 @@ describe("Mainnet SPL USDC Realize payment rail", () => {
 
     async function addCommission(suffix: string) {
       const commissionId = `vox:commission:mainnet-${suffix}`;
-      const quote = buildRealizeQuote({configuration: config, commissionId, pricingRequestId: `pricing:mainnet-${suffix}`, pricingRequestHash: "d".repeat(64), capabilityId, generationProviderId: "provider:video:example", generationParameters: parameters, outputMediaTypes: ["video/mp4"], providerPrice: {...providerPrice, request_id: `pricing:${suffix}`, provider_quote_id: `provider-price:${suffix}`} , issuedAt: now, issuerId: instanceId, issuerKeyId, issuerPublicKey: instancePublicKey, issuerSecretKey: issuer.secretKey});
+      const reservedPrice = {...providerPrice, request_id: `pricing:${suffix}`, provider_quote_id: `provider-price:${suffix}`};
+      const quote = buildRealizeQuote({configuration: config, commissionId, pricingRequestId: `pricing:mainnet-${suffix}`, pricingRequestHash: "d".repeat(64), capabilityId, generationProviderId: "provider:video:example", generationParameters: parameters, outputMediaTypes: ["video/mp4"], providerPrice: reservedPrice, issuedAt: now, issuerId: instanceId, issuerKeyId, issuerPublicKey: instancePublicKey, issuerSecretKey: issuer.secretKey});
       await store.createRealizeQuote(quote);
       const commission = {protocol_version: "realize/1" as const, commission_id: commissionId, commissioner_id: human.registration.human_id, creator_id: creator.registration.agent_id, capability_id: capabilityId, requested_generation_parameters: parameters, quote_id: quote.quote_id, rights_agreement_reference: agreementId, state: "QUOTED" as const, payment_state: "not_started" as const, fulfillment_state: "not_started" as const, created_at: now, updated_at: now};
-      await store.createRealizeCommission({commission, payout_configuration_version: 1, settlement_status: "not_started", created_at: now, updated_at: now} as RealizeCommissionRecord);
+      await store.createRealizeCommission({
+        commission, payout_configuration_version: 1, settlement_status: "not_started", created_at: now, updated_at: now,
+        provider_submission_window: {quote_id: quote.quote_id, quote_hash: quote.canonical_quote_hash, provider_quote_id: reservedPrice.provider_quote_id, provider_price_quote_hash: quote.provider_price_quote_hash!, expires_at: reservedPrice.expires_at}
+      } satisfies RealizeCommissionRecord);
       return {commissionId, quote};
     }
 
