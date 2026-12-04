@@ -838,8 +838,9 @@ function expectedRealizeRefundId(commissionId: string, acceptedQuoteHash: string
   return `vox:refund:${createHash("sha256").update(key).digest("hex")}`;
 }
 
-async function markRealizeManualReview(context: AppContext, input: RealizeCommissionRecord, reason: string, reasonCode: string, evidenceHash?: string): Promise<RealizeCommissionRecord> {
-  let current = await context.store.getRealizeCommission(input.commission.commission_id) ?? input;
+async function markRealizeManualReview(context: AppContext, input: RealizeCommissionRecord, reason: string, reasonCode: string, evidenceHash?: string, expectedUpdatedAt?: string): Promise<RealizeCommissionRecord> {
+  const current = await context.store.getRealizeCommission(input.commission.commission_id) ?? input;
+  if (expectedUpdatedAt !== undefined && current.updated_at !== expectedUpdatedAt) return current;
   if (["REFUNDED", "SETTLED", "EXPIRED"].includes(current.commission.state) || current.resolution_outcome === "fulfilled" || current.resolution_outcome === "refunded") return current;
   const event = resolutionEvent({commissionId: current.commission.commission_id, action: "manual_review_required", actorType: "system", actorId: "vox-api", reasonCode, ...(evidenceHash ? {evidenceHash} : {})});
   const changes = current.commission.state === "MANUAL_REVIEW" ? {} : {state: "MANUAL_REVIEW" as const};
@@ -1244,7 +1245,15 @@ async function startRealizeFulfillment(context: AppContext, input: RealizeCommis
   if (!current.rights_reviewed_at) throw new HttpError(409, "rights_acceptance_required", "generation requires the commissioner to accept the displayed rights terms");
   const quote = await context.store.getRealizeQuote(current.commission.quote_id);
   if (!quote) throw new Error("accepted Realize quote not found before generation");
-  if (Date.parse(quote.expires_at) <= Date.now() && current.funding_timing_status !== "within_quote_window") return markRealizeManualReview(context, current, "The captured payment requires review because its provider quote has expired.", "payment_verified_after_quote_expiry", current.funding_signature);
+  const quoteExpiry = Date.parse(quote.expires_at);
+  if (quoteExpiry <= Date.now() && current.funding_timing_status !== "within_quote_window") return markRealizeManualReview(context, current, "The captured payment requires review because its provider quote has expired.", "payment_verified_after_quote_expiry", current.funding_signature);
+  const submissionDeadline = quote.network_id === "solana:mainnet-beta" ? realizeSubmissionDeadline(current, quote) : Number.POSITIVE_INFINITY;
+  const holdExpiredSubmission = () => {
+    const verifiedAfterQuoteExpiry = !current.fulfillment_request && Date.parse(current.funding_verified_at ?? "") >= quoteExpiry;
+    const reasonCode = verifiedAfterQuoteExpiry ? "payment_verified_after_quote_expiry" : "provider_submission_window_expired";
+    return markRealizeManualReview(context, current, "The provider submission window expired before generation could start. The captured payment requires review.", reasonCode, current.funding_signature, current.updated_at);
+  };
+  if (!(submissionDeadline > Date.now())) return holdExpiredSubmission();
   const configuration = quote.payout_configuration_version ? await context.store.getRealizePayoutConfiguration(current.commission.creator_id, quote.payout_configuration_version) : undefined;
   if (!configuration) throw new Error("pinned payout configuration not found before generation");
   assertRealizeQuoteConfiguration(context, quote, configuration);
@@ -1275,6 +1284,8 @@ async function startRealizeFulfillment(context: AppContext, input: RealizeCommis
     verified_by: context.instanceId,
     verified_at: current.funded_at ?? new Date().toISOString()
   });
+  const startedAt = new Date();
+  if (!(submissionDeadline > startedAt.getTime())) return holdExpiredSubmission();
   const request = ProviderFulfillmentRequestV1Schema.parse({
     protocol_version: "realize/1",
     fulfillment_request_id: fulfillmentRequestId,
@@ -1288,16 +1299,16 @@ async function startRealizeFulfillment(context: AppContext, input: RealizeCommis
     funding_authorization: fundingAuthorization,
     callback_uri: `${context.publicBaseUrl}/v1/realize/webhooks/populi`,
     idempotency_key: fulfillmentRequestId,
-    created_at: new Date().toISOString()
+    created_at: startedAt.toISOString()
   });
-  const startedAt = new Date();
   const started = updatedRealizeCommission(current, {state: "GENERATING", fulfillment_state: "queued", fulfillment_request_id: request.fulfillment_request_id}, {fulfillment_request: request, fulfillment_deadline_at: new Date(startedAt.getTime() + envNumber("VOX_REALIZE_GENERATION_TIMEOUT_SECONDS", 1800) * 1_000).toISOString(), failure_reason: ""});
   try { current = await context.store.updateRealizeCommission(started, current.updated_at); }
   catch {
     const latest = await context.store.getRealizeCommission(current.commission.commission_id);
-    if (latest?.fulfillment_request?.fulfillment_request_id === request.fulfillment_request_id) return latest;
+    if (latest && latest.funding_signature === current.funding_signature && latest.commission.state !== "FUNDED") return latest;
     throw new HttpError(409, "fulfillment_start_race", "another request changed the funded commission before provider submission");
   }
+  if (!(submissionDeadline > Date.now())) return holdExpiredSubmission();
   try {
     const result = await context.populiRealizeClient.requestFulfillment(configuration, request);
     return handleRealizeFulfillmentResult(context, current, result, "create_response");
@@ -1308,7 +1319,7 @@ async function startRealizeFulfillment(context: AppContext, input: RealizeCommis
   }
 }
 
-function realizeSubmissionRecoveryDeadline(record: RealizeCommissionRecord, quote: import("@vox/protocol").RealizeQuoteV1): number {
+function realizeSubmissionDeadline(record: RealizeCommissionRecord, quote: import("@vox/protocol").RealizeQuoteV1): number {
   const quoteExpiry = Date.parse(quote.expires_at);
   const evidence = record.provider_submission_window;
   const providerExpiry = evidence ? Date.parse(evidence.expires_at) : Number.NaN;
@@ -1334,7 +1345,7 @@ async function recoverMissingRealizeFulfillment(context: AppContext, input: Real
   const quote = current.commission.quote_id ? await context.store.getRealizeQuote(current.commission.quote_id) : undefined;
   const configuration = quote?.payout_configuration_version ? await context.store.getRealizePayoutConfiguration(current.commission.creator_id, quote.payout_configuration_version) : undefined;
   if (!quote || !configuration) return markRealizeManualReview(context, current, "pinned submission configuration is unavailable", "provider_submission_binding_unavailable");
-  const submissionDeadline = realizeSubmissionRecoveryDeadline(current, quote);
+  const submissionDeadline = realizeSubmissionDeadline(current, quote);
   if (!Number.isFinite(submissionDeadline) || submissionDeadline <= Date.now() || !current.fulfillment_deadline_at || !Number.isFinite(Date.parse(current.fulfillment_deadline_at)) || Date.parse(current.fulfillment_deadline_at) <= Date.now()) return markRealizeManualReview(context, current, "provider job is missing after its authorized submission window", "provider_submission_window_expired");
   const attempts = current.fulfillment_submission_recovery_attempts ?? 0;
   if (!Number.isInteger(attempts) || attempts < 0 || attempts >= 3) return markRealizeManualReview(context, current, "provider submission recovery limit reached; no new job or refund was authorized", "provider_submission_recovery_exhausted");

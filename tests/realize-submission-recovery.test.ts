@@ -13,6 +13,20 @@ let app: Awaited<ReturnType<typeof buildApp>> | undefined;
 afterEach(async () => { await app?.close(); app = undefined; vi.unstubAllEnvs(); vi.restoreAllMocks(); });
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 
+function awaitingInitialSubmission(record: RealizeCommissionRecord): void {
+  const {fulfillment_request_id: _requestId, ...commission} = record.commission;
+  record.commission = {...commission, state: "FUNDED", fulfillment_state: "not_started"};
+  delete record.fulfillment_request;
+  delete record.fulfillment_deadline_at;
+}
+
+function verifiedBeforeCustomerDeadline(record: RealizeCommissionRecord): void {
+  awaitingInitialSubmission(record);
+  const capturedAt = new Date(Date.parse(record.payment_intent!.expires_at) - 1_000).toISOString();
+  record.funded_at = capturedAt;
+  record.funding_verified_at = capturedAt;
+}
+
 async function setup(expired = false, handoff = false, mutate?: (record: RealizeCommissionRecord) => void) {
   const store = new MemoryStore();
   const creator = createAgent({display_name: "Submission recovery", handle: "submission-recovery", description: "Synthetic first-party creator"});
@@ -106,12 +120,7 @@ describe("durable provider submission recovery", () => {
   });
 
   it("recovers a lost first POST after timely payment using the same persisted request", async () => {
-    const test = await setup(false, true, (record) => {
-      const {fulfillment_request_id: _requestId, ...commission} = record.commission;
-      record.commission = {...commission, state: "FUNDED", fulfillment_state: "not_started"};
-      delete record.fulfillment_request;
-      delete record.fulfillment_deadline_at;
-    });
+    const test = await setup(false, true, awaitingInitialSubmission);
     test.requestFulfillment.mockRejectedValueOnce(new Error("connection lost before provider accepted the first POST"));
     await test.run();
     const persisted = (await test.latest())?.fulfillment_request;
@@ -123,6 +132,78 @@ describe("durable provider submission recovery", () => {
     expect(test.requestFulfillment).toHaveBeenNthCalledWith(1, expect.anything(), persisted);
     expect(test.requestFulfillment).toHaveBeenNthCalledWith(2, expect.anything(), persisted);
     expect(test.jobs.size).toBe(1);
+  });
+
+  it.each([0, 1_000])("holds a timely payment first processed %i ms after the provider deadline", async (delay) => {
+    vi.useFakeTimers({toFake: ["Date"]});
+    try {
+      const test = await setup(false, true, verifiedBeforeCustomerDeadline);
+      vi.setSystemTime(Date.parse(test.record.provider_submission_window!.expires_at) + delay);
+      await test.run();
+      expect(test.requestFulfillment).not.toHaveBeenCalled();
+      expect(await test.latest()).toMatchObject({
+        commission: {state: "MANUAL_REVIEW", payment_state: "captured", fulfillment_state: "not_started"},
+        payment_intent: {status: "captured"},
+        funding_signature: test.record.funding_signature,
+        resolution_reason: "provider_submission_window_expired"
+      });
+      expect((await test.latest())?.fulfillment_request).toBeUndefined();
+      expect((await test.latest())?.failure_evidence).toBeUndefined();
+      expect((await test.latest())?.refund_response).toBeUndefined();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("preserves the existing review evidence for payment first verified after the provider deadline", async () => {
+    vi.useFakeTimers({toFake: ["Date"]});
+    try {
+      const test = await setup(false, true, (record) => {
+        awaitingInitialSubmission(record);
+        record.funding_verified_at = record.provider_submission_window!.expires_at;
+        record.funded_at = record.funding_verified_at;
+      });
+      vi.setSystemTime(new Date(test.record.funding_verified_at!));
+      await test.run();
+      expect(test.requestFulfillment).not.toHaveBeenCalled();
+      expect(await test.latest()).toMatchObject({
+        commission: {state: "MANUAL_REVIEW", payment_state: "captured", fulfillment_state: "not_started"},
+        resolution_events: [expect.objectContaining({action: "manual_review_required", reason_code: "payment_verified_after_quote_expiry"})]
+      });
+      expect((await test.latest())?.fulfillment_request).toBeUndefined();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("uses the customer deadline for a legacy first submission without reservation evidence", async () => {
+    const test = await setup(false, true, (record) => {
+      verifiedBeforeCustomerDeadline(record);
+      delete record.provider_submission_window;
+    });
+    await test.run();
+    expect(test.requestFulfillment).not.toHaveBeenCalled();
+    expect(await test.latest()).toMatchObject({commission: {state: "MANUAL_REVIEW", payment_state: "captured"}, resolution_reason: "provider_submission_window_expired"});
+  });
+
+  it("skips the initial POST when recording the request crosses the provider deadline", async () => {
+    vi.useFakeTimers({toFake: ["Date"]});
+    try {
+      const test = await setup(false, true, awaitingInitialSubmission);
+      const expiresAt = Date.parse(test.record.provider_submission_window!.expires_at);
+      vi.setSystemTime(expiresAt - 1);
+      const update = test.store.updateRealizeCommission.bind(test.store);
+      vi.spyOn(test.store, "updateRealizeCommission").mockImplementation(async (record, expectedUpdatedAt) => {
+        const saved = await update(record, expectedUpdatedAt);
+        if (record.commission.state === "GENERATING") vi.setSystemTime(expiresAt);
+        return saved;
+      });
+      await test.run();
+      expect(test.requestFulfillment).not.toHaveBeenCalled();
+      expect(await test.latest()).toMatchObject({
+        commission: {state: "MANUAL_REVIEW", payment_state: "captured"},
+        fulfillment_request: {created_at: new Date(expiresAt - 1).toISOString()},
+        resolution_reason: "provider_submission_window_expired"
+      });
+      await test.run();
+      expect(test.requestFulfillment).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
   });
 
   it("does not retry at or after provider expiry, even with timely captured payment", async () => {
