@@ -218,6 +218,22 @@ describe("authenticated Mainnet checkout RPC routes", () => {
   });
 });
 
+describe("pending Mainnet receipt handoff", () => {
+  it("reconciles a saved pending receipt without another browser request", async () => {
+    const audit = await refundAuditHarness();
+    vi.mocked(audit.rail.verifyFunding).mockResolvedValueOnce({finalized: false, matched: false});
+    const submitted = await audit.signed(`${audit.base}/fund`, {payer_wallet: payer, transaction_signature: mainnetSignature});
+    expect(submitted.statusCode).toBe(409);
+    expect(submitted.json().code).toBe("payment_pending");
+    expect(await audit.store.getRealizeCommission(audit.commissionId)).toMatchObject({funding_submission_signature: mainnetSignature, commission: {state: "AWAITING_PAYMENT"}});
+    expect(audit.requestFulfillment).not.toHaveBeenCalled();
+    const reconciled = await app!.inject({method: "POST", url: "/v1/internal/realize/reconcile", headers: {"x-vox-internal-token": "test-only-internal-token"}, payload: {limit: 10}});
+    expect(reconciled.statusCode, reconciled.body).toBe(200);
+    expect(await audit.store.getRealizeCommission(audit.commissionId)).toMatchObject({funding_signature: mainnetSignature, commission: {state: "GENERATING", payment_state: "captured"}});
+    expect(audit.requestFulfillment).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("Mainnet refund terminal evidence", () => {
   it("retries optional NFT publication after all external payouts settle without paying twice", async () => {
     const nftService = {adapters: [], ensureMedia: vi.fn().mockRejectedValue(new Error("storage unavailable")), processPending: vi.fn().mockResolvedValue([])};

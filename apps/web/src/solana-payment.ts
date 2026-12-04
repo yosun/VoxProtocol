@@ -91,6 +91,8 @@ export interface SendUsdcPaymentInput extends UsdcPaymentAuthorization, Checkout
   onPrepared: (attempt: UsdcPaymentAttempt) => void | Promise<void>;
   onWalletApprovalRequested?: () => void;
   onSubmitted?: (signature: string, explorerUrl: string) => void | Promise<void>;
+  /** A broadcast was attempted and its durable signature can be handed to VOX. */
+  onBroadcastAttempted?: (signature: string) => void;
 }
 
 export interface SolanaPaymentResult {
@@ -355,8 +357,10 @@ export async function sendUsdcPayment(input: SendUsdcPaymentInput): Promise<Sola
     try {
       await connection.sendRawTransaction(signed.signedTransaction, {preflightCommitment: "confirmed"});
     } catch {
+      input.onBroadcastAttempted?.(signature);
       return {signature, explorerUrl: paymentExplorerUrl(signature, input.cluster), confirmation: "pending"};
     }
+    input.onBroadcastAttempted?.(signature);
   } else if (features[SolanaSignAndSendTransaction] && input.account.features.includes(SolanaSignAndSendTransaction)) {
     // These wallets may broadcast without returning a signature. Persist an
     // unresolved attempt before calling them, so a timeout survives refresh.
@@ -370,7 +374,13 @@ export async function sendUsdcPayment(input: SendUsdcPaymentInput): Promise<Sola
     });
     if (sent?.signature?.length !== 64) throw new Error("The wallet did not return a valid Solana transaction signature. Check the original wallet receipt before continuing.");
     signature = encodeBase58(sent.signature);
-    await input.onSubmitted?.(signature, paymentExplorerUrl(signature, input.cluster));
+    try {
+      await input.onSubmitted?.(signature, paymentExplorerUrl(signature, input.cluster));
+    } finally {
+      // The wallet may already have sent it even if saving its returned
+      // signature locally fails. Still try to hand the receipt to VOX.
+      input.onBroadcastAttempted?.(signature);
+    }
   } else {
     throw new Error("This wallet does not support Solana transaction signing.");
   }

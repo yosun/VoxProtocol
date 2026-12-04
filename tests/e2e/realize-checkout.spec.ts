@@ -56,6 +56,7 @@ type MockState = {
   sourceBalance: bigint;
   fundCalls: Array<Record<string, any>>;
   rejectFunding: boolean;
+  failFundingHandoffs?: number;
   sentPayment?: {payer: string; destination: string; amount: string; memo: string};
   publicProvenance?: Record<string, any>;
   publicAttribution?: string;
@@ -343,6 +344,10 @@ async function installMocks(page: Page, sourceBalance = PAYER_USDC, rejectFundin
     if (request.method() === "POST" && path === `/v1/realize/commissions/${COMMISSION_ID}/fund`) {
       const body = request.postDataJSON() as Record<string, any>;
       state.fundCalls.push(body);
+      if (state.failFundingHandoffs) {
+        state.failFundingHandoffs -= 1;
+        return json(route, {error: "The handoff response was lost.", code: "temporarily_unavailable"}, 503);
+      }
       if (state.rejectFunding) return json(route, {error: "The mock verifier has not finalized the escrow payment.", code: "payment_pending"}, 409);
       state.funded = true;
       state.commission = makeCommission(state.commission ?? {}, {state: state.settlementMode ? "COMPLETED" : "SETTLED", payment_state: state.settlementMode ? "captured" : "settled", fulfillment_state: "completed", quote_id: state.quote?.quote_id, accepted_quote_hash: state.quote?.canonical_quote_hash, payment_intent_id: "payment-intent:e2e"});
@@ -747,6 +752,47 @@ test("Mainnet payment uses authenticated checkout RPC even when public browser R
   expect(directCalls).toBe(0);
   expect(state.rpcBroadcasts).toHaveLength(1);
   expect(state.fundCalls).toHaveLength(1);
+});
+
+test("hands the saved payment receipt to VOX before finality or browser closure", async ({page}) => {
+  const state = await installMocks(page);
+  state.signatureConfirmation = "confirmed";
+  state.rejectFunding = true;
+  await createWallet(page, false, true);
+  await page.goto("/");
+  await page.getByRole("button", {name: "Realize by post"}).click();
+  const checkout = page.getByRole("dialog", {name: "Realize commission checkout"});
+  await checkout.getByRole("button", {name: "Get my price"}).click();
+  await checkout.getByRole("button", {name: "Connect VOX Test Wallet"}).click();
+  await checkout.getByRole("checkbox", {name: "I agree to the usage terms and this price."}).check();
+  await checkout.getByRole("button", {name: "Continue to payment"}).click();
+  await checkout.getByRole("button", {name: "Pay 1.00 USDC"}).click();
+  await expect.poll(() => state.fundCalls.length).toBe(1);
+  expect(state.rpcBroadcasts).toHaveLength(1);
+  const tx = Transaction.from(Buffer.from(state.rpcBroadcasts[0]!, "base64"));
+  expect(state.fundCalls[0]).toEqual({payer_wallet: PAYER.toBase58(), transaction_signature: getBase58Decoder().decode(tx.signature!)});
+  expect(state.funded).toBe(false);
+  await page.close();
+});
+
+test("retries the same receipt when both broadcast and the first handoff lose their responses", async ({page}) => {
+  const state = await installMocks(page);
+  state.broadcastResponseLoss = true;
+  state.rejectFunding = true;
+  state.failFundingHandoffs = 1;
+  await createWallet(page, false, true);
+  await page.goto("/");
+  await page.getByRole("button", {name: "Realize by post"}).click();
+  const checkout = page.getByRole("dialog", {name: "Realize commission checkout"});
+  await checkout.getByRole("button", {name: "Get my price"}).click();
+  await checkout.getByRole("button", {name: "Connect VOX Test Wallet"}).click();
+  await checkout.getByRole("checkbox", {name: "I agree to the usage terms and this price."}).check();
+  await checkout.getByRole("button", {name: "Continue to payment"}).click();
+  await checkout.getByRole("button", {name: "Pay 1.00 USDC"}).click();
+  await expect.poll(() => state.fundCalls.length).toBe(2);
+  expect(state.rpcBroadcasts).toHaveLength(1);
+  expect(state.fundCalls[1]).toEqual(state.fundCalls[0]);
+  await page.close();
 });
 
 test("retains separate NFT publication consent when acceptance succeeds but status fails", async ({page}) => {

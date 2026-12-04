@@ -705,6 +705,9 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
     let paymentSubmitted = false;
     let preparedAttempt: UsdcPaymentAttempt | undefined;
     let financialStarted = false;
+    type HandoffResult = "accepted" | "pending" | "retryable" | "rejected";
+    let fundingHandoff: Promise<HandoffResult> | undefined;
+    let retryFundingHandoff: (() => Promise<HandoffResult>) | undefined;
     const attemptId = crypto.randomUUID();
     try {
       const onWalletApprovalRequested = () => setPaymentProgress("wallet_approval");
@@ -739,9 +742,28 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
           if (paymentAttempt?.kind === "wallet_submission") setPendingPaymentAttempt(undefined);
         }
       };
+      const onBroadcastAttempted = (signature: string) => {
+        // The server must know the receipt even if the customer closes this
+        // page while Solana finality is pending. A pending response is expected:
+        // the server persists the signature before checking finality and its
+        // reconciler will retry it. Local recovery remains the fallback if this
+        // request cannot reach the server.
+        const body = {payer_wallet: funding.payer_wallet, transaction_signature: signature};
+        const path = `${commissionPath(commissionId)}/fund`;
+        retryFundingHandoff = async () => {
+          try {
+            await api.fundRealizeCommission(commissionId, body, await signRealizeRequest(identity, "POST", path, body), true);
+            return "accepted";
+          } catch (reason) {
+            if (reason instanceof ApiError && reason.code === "payment_pending") return "pending";
+            return !(reason instanceof ApiError) || reason.kind === "network" || (reason.status ?? 0) >= 500 ? "retryable" : "rejected";
+          }
+        };
+        fundingHandoff = retryFundingHandoff();
+      };
       const sent = funding.mode === "escrow"
         ? await sendRealizeEscrowPayment({wallet: connected.wallet, account: connected.account, supportedTransactionVersions: connected.supportedTransactionVersions, payerAddress: connected.account.address, commission: commissionStatus!.commission, quote, issuerPublicKey: quote.issuer_public_key, funding, cluster: networkName, onWalletApprovalRequested, onSubmitted})
-        : await sendUsdcPayment({...directFundingAuthorization(commissionStatus!.commission, quote, funding), ...rpcOptions, wallet: connected.wallet, account: connected.account, supportedTransactionVersions: connected.supportedTransactionVersions, quoteExpiresAt: quote.expires_at, onWalletApprovalRequested, onPrepared, onSubmitted});
+        : await sendUsdcPayment({...directFundingAuthorization(commissionStatus!.commission, quote, funding), ...rpcOptions, wallet: connected.wallet, account: connected.account, supportedTransactionVersions: connected.supportedTransactionVersions, quoteExpiresAt: quote.expires_at, onWalletApprovalRequested, onPrepared, onSubmitted, onBroadcastAttempted});
       if (sent.confirmation === "failed") {
         paymentSubmitted = false;
         setPaymentProgress(undefined);
@@ -750,15 +772,34 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
         throw new Error("The Solana transaction failed. No commission was funded; request a fresh quote before retrying.");
       }
       if (sent.confirmation === "pending") {
+        // If the first handoff failed at the network boundary, retry the same
+        // receipt once. A payment_pending response already means it is saved.
+        if (fundingHandoff && retryFundingHandoff) {
+          const retry = retryFundingHandoff;
+          void fundingHandoff.then((result) => result === "retryable" ? retry() : undefined);
+        }
         setPaymentProgress("solana_confirmation");
         setPendingSignature(sent.signature);
-        await refreshStatus(commissionId, identity).catch(() => undefined);
+        const updated = await refreshStatus(commissionId, identity).catch(() => undefined);
+        if (updated && paymentWasReceived(updated.commission.payment_state)) {
+          await resolveFinancial("captured", attemptId, sent.signature);
+          return;
+        }
         setError("Payment confirmation is delayed. Your transaction signature is saved; check its status before continuing and do not pay again.");
         return;
       }
       // A wallet response is only a submitted transaction. The authenticated API
       // independently verifies finalized chain state before payment becomes captured.
       setPaymentProgress("vox_verification");
+      if (fundingHandoff && await fundingHandoff === "accepted") {
+        try {
+          const updated = await refreshStatus(commissionId, identity);
+          if (paymentWasReceived(updated.commission.payment_state)) {
+            await resolveFinancial("captured", attemptId, sent.signature);
+            return;
+          }
+        } catch { /* Retry the same signature below if the status read failed. */ }
+      }
       await submitFunding(sent.signature, attemptId);
     } catch (reason) {
       const expiredBeforeWalletInvocation = reason instanceof PaymentQuoteExpiredError && reason.checkpointState === "wallet_not_invoked";

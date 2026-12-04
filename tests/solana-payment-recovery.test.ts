@@ -187,12 +187,29 @@ describe("USDC wallet broadcast recovery", () => {
   it("retains the payment identity when an accepted RPC broadcast loses its response", async () => {
     walletFeatures();
     const checkpoint = vi.fn();
+    const handedOff = vi.fn();
     vi.mocked(Connection.prototype.sendRawTransaction).mockRejectedValue(new Error("connection closed after broadcast"));
-    const result = await sendUsdcPayment(paymentInput(checkpoint));
+    const result = await sendUsdcPayment({...paymentInput(checkpoint), onBroadcastAttempted: handedOff});
     const attempt = checkpoint.mock.calls[0]![0] as UsdcPaymentAttempt;
     expect(attempt.kind).toBe("signed");
     expect(result).toMatchObject({signature: attempt.kind === "signed" ? attempt.signature : undefined, confirmation: "pending"});
+    expect(handedOff).toHaveBeenCalledExactlyOnceWith(result.signature);
     expect(Connection.prototype.sendRawTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  it("hands off the saved signature after broadcast and before checking finality", async () => {
+    walletFeatures();
+    const handedOff = vi.fn();
+    vi.mocked(Connection.prototype.sendRawTransaction).mockImplementation(async () => {
+      expect(handedOff).not.toHaveBeenCalled();
+      return "rpc-result";
+    });
+    vi.mocked(Connection.prototype.getSignatureStatuses).mockImplementation(async () => {
+      expect(handedOff).toHaveBeenCalledOnce();
+      return {context: {slot: 10}, value: [{slot: 10, confirmations: null, err: null, confirmationStatus: "finalized"}]};
+    });
+    const result = await sendUsdcPayment({...paymentInput(), onBroadcastAttempted: handedOff});
+    expect(handedOff).toHaveBeenCalledExactlyOnceWith(result.signature);
   });
 
   it("continues polling after a confirmed fork error instead of releasing the payment for retry", async () => {
@@ -363,9 +380,19 @@ describe("USDC wallet broadcast recovery", () => {
   it("uses only the connected account's signing capabilities even when the wallet advertises both globally", async () => {
     const wallet = walletFeatures();
     const input = paymentInput();
-    await sendUsdcPayment({...input, account: {...input.account, features: [SolanaSignAndSendTransaction]}});
+    const handedOff = vi.fn();
+    const result = await sendUsdcPayment({...input, account: {...input.account, features: [SolanaSignAndSendTransaction]}, onBroadcastAttempted: handedOff});
+    expect(handedOff).toHaveBeenCalledExactlyOnceWith(result.signature);
     expect(wallet.signTransaction).not.toHaveBeenCalled();
     expect(wallet.signAndSendTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  it("hands off a sign-and-send receipt even if the post-broadcast local save fails", async () => {
+    walletFeatures();
+    const input = paymentInput();
+    const handedOff = vi.fn();
+    await expect(sendUsdcPayment({...input, account: {...input.account, features: [SolanaSignAndSendTransaction]}, onSubmitted: () => { throw new Error("storage unavailable"); }, onBroadcastAttempted: handedOff})).rejects.toThrow("storage unavailable");
+    expect(handedOff).toHaveBeenCalledOnce();
   });
 
   it("refuses wallet-global signing methods absent from the connected account", async () => {
