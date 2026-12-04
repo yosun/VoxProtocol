@@ -110,10 +110,12 @@ import {
   HttpSolanaRealizeSettlementClient,
   RealizeCreatorPayoutConfigurationV1Schema,
   DEFAULT_MAINNET_PRICING_POLICY,
+  MAINNET_PROVIDER_HANDOFF_BUFFER_MS,
   requiresExplicitMainnetRefundApproval,
   FIRST_PARTY_RIGHTS_REFERENCE_PREFIX,
   createFirstPartyRealizeRightsPolicy,
   buildRealizeQuote,
+  RealizeQuoteWindowUnavailableError,
   createRealizeSettlementInstruction,
   generationParametersHash,
   newRealizeId,
@@ -1306,6 +1308,22 @@ async function startRealizeFulfillment(context: AppContext, input: RealizeCommis
   }
 }
 
+function realizeSubmissionRecoveryDeadline(record: RealizeCommissionRecord, quote: import("@vox/protocol").RealizeQuoteV1): number {
+  const quoteExpiry = Date.parse(quote.expires_at);
+  const evidence = record.provider_submission_window;
+  const providerExpiry = evidence ? Date.parse(evidence.expires_at) : Number.NaN;
+  const fundingBlockTime = record.funding_block_time;
+  const fundedAt = Date.parse(record.funded_at ?? "");
+  // Only fresh, quote-bound Mainnet records with proven timely funding may use
+  // the private provider reservation. Legacy and Devnet records fail closed.
+  if (quote.network_id === "solana:mainnet-beta" && evidence && quote.provider_price_quote_id && quote.provider_price_quote_hash && evidence.quote_id === quote.quote_id && evidence.quote_hash === quote.canonical_quote_hash &&
+      evidence.provider_quote_id === quote.provider_price_quote_id && evidence.provider_price_quote_hash === quote.provider_price_quote_hash &&
+      Number.isFinite(providerExpiry) && providerExpiry >= quoteExpiry + MAINNET_PROVIDER_HANDOFF_BUFFER_MS && record.funding_timing_status === "within_quote_window" &&
+      fundingBlockTime !== undefined && Number.isSafeInteger(fundingBlockTime) && fundingBlockTime >= 0 && fundingBlockTime * 1_000 + 999 <= quoteExpiry &&
+      fundingBlockTime * 1_000 + 999 >= Date.parse(quote.issued_at) && Number.isFinite(fundedAt) && fundedAt >= Date.parse(quote.issued_at) && fundedAt < providerExpiry) return providerExpiry;
+  return quoteExpiry;
+}
+
 async function recoverMissingRealizeFulfillment(context: AppContext, input: RealizeCommissionRecord): Promise<RealizeCommissionRecord> {
   let current = await context.store.getRealizeCommission(input.commission.commission_id) ?? input;
   const eligible = (record: RealizeCommissionRecord) => record.commission.state === "GENERATING" && record.commission.payment_state === "captured" && !record.resolution_outcome && !record.failure_evidence && !record.refund_approval && !record.refund_response && !record.settlement_instruction && !record.fulfillment_completion_claimed;
@@ -1316,7 +1334,8 @@ async function recoverMissingRealizeFulfillment(context: AppContext, input: Real
   const quote = current.commission.quote_id ? await context.store.getRealizeQuote(current.commission.quote_id) : undefined;
   const configuration = quote?.payout_configuration_version ? await context.store.getRealizePayoutConfiguration(current.commission.creator_id, quote.payout_configuration_version) : undefined;
   if (!quote || !configuration) return markRealizeManualReview(context, current, "pinned submission configuration is unavailable", "provider_submission_binding_unavailable");
-  if (Date.parse(quote.expires_at) <= Date.now() || !current.fulfillment_deadline_at || Date.parse(current.fulfillment_deadline_at) <= Date.now()) return markRealizeManualReview(context, current, "provider job is missing after its authorized submission window", "provider_submission_window_expired");
+  const submissionDeadline = realizeSubmissionRecoveryDeadline(current, quote);
+  if (!Number.isFinite(submissionDeadline) || submissionDeadline <= Date.now() || !current.fulfillment_deadline_at || !Number.isFinite(Date.parse(current.fulfillment_deadline_at)) || Date.parse(current.fulfillment_deadline_at) <= Date.now()) return markRealizeManualReview(context, current, "provider job is missing after its authorized submission window", "provider_submission_window_expired");
   const attempts = current.fulfillment_submission_recovery_attempts ?? 0;
   if (!Number.isInteger(attempts) || attempts < 0 || attempts >= 3) return markRealizeManualReview(context, current, "provider submission recovery limit reached; no new job or refund was authorized", "provider_submission_recovery_exhausted");
   try {
@@ -1339,7 +1358,7 @@ async function recoverMissingRealizeFulfillment(context: AppContext, input: Real
     const requestMatches = request.fulfillment_request_id === expectedId && current.commission.fulfillment_request_id === expectedId && request.idempotency_key === expectedId &&
       request.commission_id === current.commission.commission_id && request.quote_id === quote.quote_id && request.accepted_quote_hash === quote.canonical_quote_hash &&
       request.generation_provider_id === quote.generation_provider_id && request.provider_quote_id === quote.provider_price_quote_id && parametersMatch &&
-      canonicalize(request.output_media_types) === canonicalize(quote.output_media_types ?? ["video/mp4"]) && Date.parse(request.created_at) >= Date.parse(quote.issued_at) && Date.parse(request.created_at) <= Date.parse(quote.expires_at);
+      canonicalize(request.output_media_types) === canonicalize(quote.output_media_types ?? ["video/mp4"]) && Date.parse(request.created_at) >= Date.parse(quote.issued_at) && Date.parse(request.created_at) <= submissionDeadline;
     const authorizationMatches = intent && authorization.authorization_id === expectedAuthorizationId && authorization.commission_id === current.commission.commission_id &&
       authorization.payment_intent_id === expectedIntentId && authorization.accepted_quote_hash === quote.canonical_quote_hash && authorization.total_amount_usdc_atomic === intent.amount_usdc_atomic &&
       authorization.provider_amount_usdc_atomic === (quote.provider_cost_usdc_atomic ?? quote.provider_base_price_usdc_atomic) && authorization.network_id === quote.network_id &&
@@ -1348,11 +1367,11 @@ async function recoverMissingRealizeFulfillment(context: AppContext, input: Real
     await activeRealizeRightsAgreement(context, configuration, current.commission.commissioner_id, current.commission.commission_id);
     const latest = await context.store.getRealizeCommission(current.commission.commission_id);
     if (!latest || latest.updated_at !== current.updated_at || !eligible(latest)) return latest ?? current;
-    if (Date.parse(quote.expires_at) <= Date.now()) return markRealizeManualReview(context, latest, "provider quote expired before recovery could submit", "provider_submission_window_expired");
+    if (submissionDeadline <= Date.now() || Date.parse(latest.fulfillment_deadline_at!) <= Date.now()) return markRealizeManualReview(context, latest, "provider quote expired before recovery could submit", "provider_submission_window_expired");
     current = await context.store.updateRealizeCommission(updatedRealizeCommission(latest, {}, {fulfillment_submission_recovery_attempts: attempts + 1, provider_poll_not_before: new Date(Date.now() + 30_000).toISOString()}), latest.updated_at);
     // Populi durably binds this exact canonical body/idempotency key, provider
     // quote and funding authorization to one job. Never rebuild its timestamps.
-    if (Date.parse(quote.expires_at) <= Date.now() || current.fulfillment_deadline_at && Date.parse(current.fulfillment_deadline_at) <= Date.now()) return markRealizeManualReview(context, current, "provider submission window expired while recovery was being recorded", "provider_submission_window_expired");
+    if (submissionDeadline <= Date.now() || !current.fulfillment_deadline_at || Date.parse(current.fulfillment_deadline_at) <= Date.now()) return markRealizeManualReview(context, current, "provider submission window expired while recovery was being recorded", "provider_submission_window_expired");
     const result = await context.populiRealizeClient.requestFulfillment(configuration, request);
     return handleRealizeFulfillmentResult(context, current, result, "create_response");
   } catch (error) {
@@ -2750,6 +2769,9 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
       const existingCommission = await context.store.getRealizeCommission(body.commission_id);
       if (!existingCommission || existingCommission.commission.commissioner_id !== body.requester_id || existingCommission.commission.creator_id !== body.creator_id || existingCommission.commission.capability_id !== body.capability_id || realizeCanonicalHash(existingCommission.commission.requested_generation_parameters, "vox.realize.generation.parameters.v1") !== realizeCanonicalHash(body.requested_generation_parameters, "vox.realize.generation.parameters.v1")) throw new HttpError(409, "commission_mismatch", "pricing request does not match its commission");
       if (existingCommission.commission.state === "DRAFT") {
+        // The quote was stored but its commission update did not complete. A
+        // replay cannot reconstruct the private provider reservation deadline.
+        if (existingQuote.network_id === "solana:mainnet-beta") throw new HttpError(503, "price_unavailable", "creator provider price is temporarily unavailable; request a fresh quote");
         try {
           const payoutConfigurationVersion = existingQuote.payout_configuration_version ?? existingCommission.payout_configuration_version;
           await context.store.updateRealizeCommission(updatedRealizeCommission(existingCommission, {state: "QUOTED", quote_id: existingQuote.quote_id}, payoutConfigurationVersion === undefined ? {} : {payout_configuration_version: payoutConfigurationVersion}), existingCommission.updated_at);
@@ -2800,7 +2822,8 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     try { providerPrice = validateProviderPrice({providerQuote: rawProviderPrice, request: providerRequest, capabilities, now: requestedAt}); }
     catch { throw new HttpError(502, "provider_invalid_response", "Populi returned a stale or mismatched provider price"); }
     const issuedAt = new Date().toISOString();
-    const quote = buildRealizeQuote({
+    let quote;
+    try { quote = buildRealizeQuote({
       configuration,
       commissionId: body.commission_id,
       pricingRequestId: body.request_id,
@@ -2815,11 +2838,21 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
       issuerKeyId: realizeIssuerKeyId(context),
       issuerPublicKey: context.instancePublicKey,
       issuerSecretKey: context.instanceSecretKey
-    });
+    }); } catch (error) {
+      if (error instanceof RealizeQuoteWindowUnavailableError) throw new HttpError(503, "price_unavailable", "creator provider price is temporarily unavailable; request a fresh quote");
+      throw error;
+    }
     let storedQuote;
     try { storedQuote = await context.store.createRealizeQuote(quote); }
     catch (error) { throw new HttpError(409, "pricing_request_conflict", errorMessage(error)); }
-    const updated = updatedRealizeCommission(current, {state: "QUOTED", quote_id: storedQuote.quote_id}, {payout_configuration_version: configuration.version});
+    const providerSubmissionWindow = configuration.network_id === "solana:mainnet-beta" ? {
+      quote_id: storedQuote.quote_id,
+      quote_hash: storedQuote.canonical_quote_hash,
+      provider_quote_id: providerPrice.provider_quote_id,
+      provider_price_quote_hash: storedQuote.provider_price_quote_hash!,
+      expires_at: providerPrice.expires_at
+    } : undefined;
+    const updated = updatedRealizeCommission(current, {state: "QUOTED", quote_id: storedQuote.quote_id}, {payout_configuration_version: configuration.version, ...(providerSubmissionWindow ? {provider_submission_window: providerSubmissionWindow} : {})});
     try { await context.store.updateRealizeCommission(updated, current.updated_at); }
     catch { throw new HttpError(409, "commission_conflict", "commission changed while its price was being issued"); }
     return reply.send({protocol_version: "realize/1", request_id: body.request_id, creator_id: body.creator_id, quotes: [storedQuote], issued_at: issuedAt});
