@@ -2769,6 +2769,9 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
       const existingCommission = await context.store.getRealizeCommission(body.commission_id);
       if (!existingCommission || existingCommission.commission.commissioner_id !== body.requester_id || existingCommission.commission.creator_id !== body.creator_id || existingCommission.commission.capability_id !== body.capability_id || realizeCanonicalHash(existingCommission.commission.requested_generation_parameters, "vox.realize.generation.parameters.v1") !== realizeCanonicalHash(body.requested_generation_parameters, "vox.realize.generation.parameters.v1")) throw new HttpError(409, "commission_mismatch", "pricing request does not match its commission");
       if (existingCommission.commission.state === "DRAFT") {
+        // The quote was stored but its commission update did not complete. A
+        // replay cannot reconstruct the private provider reservation deadline.
+        if (existingQuote.network_id === "solana:mainnet-beta") throw new HttpError(503, "price_unavailable", "creator provider price is temporarily unavailable; request a fresh quote");
         try {
           const payoutConfigurationVersion = existingQuote.payout_configuration_version ?? existingCommission.payout_configuration_version;
           await context.store.updateRealizeCommission(updatedRealizeCommission(existingCommission, {state: "QUOTED", quote_id: existingQuote.quote_id}, payoutConfigurationVersion === undefined ? {} : {payout_configuration_version: payoutConfigurationVersion}), existingCommission.updated_at);
