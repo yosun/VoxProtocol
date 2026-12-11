@@ -109,6 +109,19 @@ describe("public HTTP pages", () => {
     expect((JSON.parse(raw.text) as {intent: {content: {text: string}}}).intent.content.text).toBe(sourceText);
   });
 
+  it("preserves literal dollar signs in public titles, metadata, structured data and posts", async () => {
+    const phrase = "Tickets cost $$ today";
+    const search = await get(`/search?q=${encodeURIComponent(phrase)}`);
+    expect(search.status).toBe(200);
+    expect(search.text).toContain(`<title>Search “${phrase}” | VOX.gold</title>`);
+    expect(search.text).toContain(`property="og:title" content="Search “${phrase}” | VOX.gold"`);
+    expect(search.text).toContain(`<h1>Results for “${phrase}”</h1>`);
+    const json = search.text.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/);
+    expect(JSON.parse(json![1]!).name).toBe(`Search results for ${phrase}`);
+    await seedPublicRecord(phrase);
+    expect((await get("/")).text).toContain(phrase);
+  });
+
   it("links to customer information on server-rendered pages without claiming a complete policy", async () => {
     const home = await get("/");
     for (const route of ["/docs/privacy", "/docs/using-vox", "/docs/support"]) {

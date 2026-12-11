@@ -378,8 +378,9 @@ async function loadShell(webDistDir: string): Promise<Shell> {
 }
 
 function upsertTag(html: string, pattern: RegExp, tag: string): string {
-  if (pattern.test(html)) return html.replace(pattern, tag);
-  return html.replace(/<\/head>/i, `${tag}</head>`);
+  // Insert content literally. String replacements interpret dollar sequences in user text.
+  if (pattern.test(html)) return html.replace(pattern, () => tag);
+  return html.replace(/<\/head>/i, () => `${tag}</head>`);
 }
 
 function upsertOrRemoveTag(html: string, pattern: RegExp, tag: string | undefined): string {
@@ -402,7 +403,7 @@ async function renderDocument(data: PageData, options: PublicRouteOptions): Prom
   const imageHeight = data.linkPreview?.imageHeight ?? (data.linkPreview?.imageUrl ? undefined : socialImage?.height ?? (data.linkPreview ? undefined : 765));
   const videoUrl = data.linkPreview?.videoUrl;
   const videoType = data.linkPreview?.videoType;
-  html = html.replace(/<title>[\s\S]*?<\/title>/i, `<title>${escapeHtml(data.title)}</title>`);
+  html = html.replace(/<title>[\s\S]*?<\/title>/i, () => `<title>${escapeHtml(data.title)}</title>`);
   html = upsertTag(html, /<meta\s+name=["']description["'][^>]*>/i, `<meta name="description" content="${escapeHtml(data.description)}">`);
   html = upsertTag(html, /<link\s+rel=["']canonical["'][^>]*>/i, `<link rel="canonical" href="${escapeHtml(canonicalUrl)}">`);
   html = upsertTag(html, /<meta\s+property=["']og:type["'][^>]*>/i, `<meta property="og:type" content="${data.linkPreview?.kind === "video" ? "video.other" : data.canonicalPath.startsWith("/post/") ? "article" : "website"}">`);
@@ -427,9 +428,9 @@ async function renderDocument(data: PageData, options: PublicRouteOptions): Prom
   html = upsertTag(html, /<meta\s+name=["']robots["'][^>]*>/i, `<meta name="robots" content="${escapeHtml(data.robots ?? "index,follow")}">`);
   const styles = shell.built ? `<style id="vox-public-extra-styles">${EXTRA_STYLES}${PROFILE_SOCIAL_STYLES}${VIDEO_OVERLAY_STYLES}${PROFILE_LIVESTREAM_STYLES}${LIVESTREAM_MODAL_STYLES}${VOX_PUBLIC_DESIGN_STYLES}</style>` : `<style id="vox-public-fallback-styles">${FALLBACK_STYLES}</style><style id="vox-public-extra-styles">${EXTRA_STYLES}${PROFILE_SOCIAL_STYLES}${VIDEO_OVERLAY_STYLES}${PROFILE_LIVESTREAM_STYLES}${LIVESTREAM_MODAL_STYLES}${VOX_PUBLIC_DESIGN_STYLES}${CUSTOMER_LINK_STYLES}</style>`;
   const structured = data.structuredData ? `<script type="application/ld+json">${safeJsonLd(data.structuredData)}</script>` : "";
-  html = html.replace(/<\/head>/i, `${styles}${structured}</head>`);
+  html = html.replace(/<\/head>/i, () => `${styles}${structured}</head>`);
   const root = `<div id="root" data-vox-rendered="true">${data.content}</div>`;
-  html = html.replace(/<div\s+id=["']root["'][^>]*>\s*<\/div>/i, root);
+  html = html.replace(/<div\s+id=["']root["'][^>]*>\s*<\/div>/i, () => root);
   return html;
 }
 
