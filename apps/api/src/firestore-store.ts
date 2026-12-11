@@ -20,7 +20,7 @@ function normalizeFollowRecord(record: FollowRecord): FollowRecord {
   return {...record, follower_type: followerType};
 }
 import {UsernameConflict} from "./errors.js";
-import {nextClaimState, registrationUsername, registrationWithoutUsername} from "./store.js";
+import {checkAnchorUpdate, registrationUsername, registrationWithoutUsername} from "./store.js";
 
 interface FirestoreStoreOptions {
   projectId?: string;
@@ -575,7 +575,7 @@ export class FirestoreStore implements VoxStore {
         const claimSnapshot = claimSnapshots.get(lock.claim_id);
         if (!claimSnapshot?.exists) continue;
         const claim = claimSnapshot.data() as AnchorClaimRecord;
-        if (claimTerminal(claim.state)) continue;
+        if (claimTerminal(claim.state) || claim.state === "submitting" || claim.state === "uncertain") continue;
         if (leaseActive(claim, nowMs) && claim.owner_id === input.owner_id) return recover(claim);
         if (claimRecoverable(claim, nowMs)) return recover(claim);
       }
@@ -632,18 +632,13 @@ export class FirestoreStore implements VoxStore {
       const batchSnapshot = await transaction.get(this.batches.doc(claim.batch_id));
       const postSnapshots = await Promise.all(claim.post_ids.map((postId) => transaction.get(this.posts.doc(postId))));
       const now = new Date();
-      if (claim.state === "uncertain" && claim.owner_id !== ownerId) claim.owner_id = ownerId;
-      if (claim.owner_id !== ownerId && claim.state !== "uncertain") throw new Error("Anchor claim is owned by another worker");
-      if (claim.owner_id === ownerId && claim.state !== "uncertain" && claim.lease_expires_at && Date.parse(claim.lease_expires_at) <= now.getTime()) throw new Error("Anchor claim lease has expired");
-      if (patch.manifest && patch.manifest.batch_id !== claim.batch_id) throw new Error("Anchor manifest does not match claim");
-      const requestedState: AnchorClaimState = patch.receipt ? (patch.receipt.finalized ? "finalized" : "submitted") : patch.state ?? (patch.manifest ? "manifested" : claim.state);
-      if (!nextClaimState(claim.state, requestedState)) throw new Error(`Invalid anchor claim transition: ${claim.state} to ${requestedState}`);
+      const requestedState = checkAnchorUpdate(claim, ownerId, patch, now);
       const existingBatch = batchSnapshot.exists ? batchSnapshot.data() as AnchorBatchRecord : undefined;
       if (existingBatch && patch.manifest && !canonicalEqual(existingBatch.manifest, patch.manifest)) throw new Error("anchor manifest is immutable");
       const manifest = existingBatch?.manifest ?? patch.manifest;
       if (patch.receipt && !manifest) throw new Error("Anchor receipt requires an immutable manifest");
       if (existingBatch?.receipt && patch.receipt && existingBatch.receipt.transaction_signature !== patch.receipt.transaction_signature) throw new Error("anchor receipt conflicts with existing transaction");
-      const next: AnchorClaimRecord = {...claim, state: requestedState, updated_at: now.toISOString()};
+      const next: AnchorClaimRecord = {...claim, owner_id: ownerId, state: requestedState, updated_at: now.toISOString()};
       if (requestedState === "submitting") next.attempts += 1;
       if (patch.transaction_signature) next.transaction_signature = patch.transaction_signature;
       if (patch.receipt) next.transaction_signature = patch.receipt.transaction_signature;

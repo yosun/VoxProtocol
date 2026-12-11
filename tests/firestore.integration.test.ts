@@ -293,6 +293,14 @@ firestoreDescribe("Firestore emulator transactional integration", () => {
     const recovered = await secondStore.claimAnchorCandidates({...claimInput, owner_id: "emulator-worker-recovery"});
     expect(recovered?.claim.claim_id).toBe(claimed.claim.claim_id);
     expect(recovered?.claim.owner_id).toBe("emulator-worker-recovery");
+    const {claim_id, owner_id} = recovered!.claim;
+    await secondStore.updateAnchorClaim(claim_id, owner_id, {state: "manifested"});
+    // Concurrent Cloud Run requests on one revision can share an owner ID.
+    const submissions = await Promise.allSettled([firstStore, secondStore].map((store) =>
+      store.updateAnchorClaim(claim_id, owner_id, {state: "submitting", lease_seconds: 60})));
+    expect(submissions.filter((entry) => entry.status === "fulfilled")).toHaveLength(1);
+    expect((await firstStore.getAnchorClaim(claim_id))?.claim.attempts).toBe(1);
+    expect(await secondStore.claimAnchorCandidates({...claimInput, owner_id})).toBeUndefined();
     const cleanup = database.batch();
     for (const ref of archivedRefs) cleanup.delete(ref);
     await cleanup.commit();

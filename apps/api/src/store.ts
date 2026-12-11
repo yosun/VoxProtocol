@@ -82,11 +82,29 @@ function statusForClaim(state: AnchorClaimState): AnchorObligation["status"] {
   }
 }
 
+export function checkAnchorUpdate(claim: AnchorClaimRecord, ownerId: string, patch: AnchorClaimPatch, now: Date): AnchorClaimState {
+  const signature = claim.transaction_signature;
+  const reconciling = claim.state === "uncertain" ||
+    (claim.state === "submitted" && !!signature && patch.receipt?.transaction_signature === signature);
+  if (claim.owner_id !== ownerId && !reconciling) throw new Error("Anchor claim is owned by another worker");
+  if (!reconciling && claim.lease_expires_at && Date.parse(claim.lease_expires_at) <= now.getTime()) throw new Error("Anchor claim lease has expired");
+  if (patch.manifest && patch.manifest.batch_id !== claim.batch_id) throw new Error("Anchor manifest does not match claim");
+  if (signature && (claim.state === "uncertain" || claim.state === "submitted" || claim.state === "finalized") &&
+      [patch.transaction_signature, patch.receipt?.transaction_signature].some((value) => value !== undefined && value !== signature)) {
+    throw new Error("Anchor signature conflicts with the pending transaction");
+  }
+  const requested = patch.receipt ? (patch.receipt.finalized ? "finalized" : "submitted") : patch.state ?? (patch.manifest ? "manifested" : claim.state);
+  if (!nextClaimState(claim.state, requested)) throw new Error(`Invalid anchor claim transition: ${claim.state} to ${requested}`);
+  return requested;
+}
+
 export function nextClaimState(current: AnchorClaimState, requested: AnchorClaimState): boolean {
   const allowed: Record<AnchorClaimState, AnchorClaimState[]> = {
     claimed: ["claimed", "manifested", "retryable_failure"],
     manifested: ["manifested", "submitting", "retryable_failure"],
-    submitting: ["submitting", "uncertain", "submitted", "finalized", "retryable_failure"],
+    // Entering submitting grants permission to send exactly once, even when
+    // concurrent tasks share the same Cloud Run revision as their owner ID.
+    submitting: ["uncertain", "submitted", "finalized", "retryable_failure"],
     uncertain: ["uncertain", "submitted", "finalized", "retryable_failure"],
     submitted: ["submitted", "finalized", "uncertain", "retryable_failure"],
     finalized: ["finalized"],
@@ -523,7 +541,7 @@ export class MemoryStore implements VoxStore {
         .sort((left, right) => right.updated_at.localeCompare(left.updated_at));
 
       for (const claim of [...this.anchorClaims.values()].sort((left, right) => right.updated_at.localeCompare(left.updated_at))) {
-        if (claim.kind !== input.kind || claimTerminal(claim.state) || !claim.post_ids.some((postId) => this.posts.has(postId))) continue;
+        if (claim.kind !== input.kind || claimTerminal(claim.state) || claim.state === "submitting" || claim.state === "uncertain" || !claim.post_ids.some((postId) => this.posts.has(postId))) continue;
         if (leaseActive(claim, nowMs) && claim.owner_id === input.owner_id) {
           claim.lease_expires_at = leaseExpiresAt;
           claim.updated_at = nowIso;
@@ -554,7 +572,8 @@ export class MemoryStore implements VoxStore {
       const selected: StoredPost[] = [];
       for (const post of candidates) {
         const claims = relatedClaims(post.post_id);
-        if (claims.some((claim) => leaseActive(claim, nowMs) || claim.state === "submitting" || claim.state === "uncertain" || claimTerminal(claim.state))) continue;
+        // Existing claims are recovered above. Do not bypass their retry delay.
+        if (claims.length) continue;
         if (post.anchoring.kind === input.kind && post.anchoring.status === "finalized") continue;
         selected.push(post);
         if (selected.length >= Math.min(Math.max(input.limit, 1), input.kind === "POST" ? 1 : 200)) break;
@@ -595,13 +614,7 @@ export class MemoryStore implements VoxStore {
       if (!claim) throw new Error("Anchor claim not found");
       const now = new Date();
       const nowIso = now.toISOString();
-      const reconciledByDifferentOwner = claim.state === "uncertain" && claim.owner_id !== ownerId;
-      if (reconciledByDifferentOwner) claim.owner_id = ownerId;
-      if (claim.owner_id !== ownerId && claim.state !== "uncertain") throw new Error("Anchor claim is owned by another worker");
-      if (claim.owner_id === ownerId && claim.state !== "uncertain" && claim.lease_expires_at && Date.parse(claim.lease_expires_at) <= now.getTime()) throw new Error("Anchor claim lease has expired");
-      if (patch.manifest && patch.manifest.batch_id !== claim.batch_id) throw new Error("Anchor manifest does not match claim");
-      const requestedState = patch.receipt ? (patch.receipt.finalized ? "finalized" : "submitted") : patch.state ?? claim.state;
-      if (!nextClaimState(claim.state, requestedState)) throw new Error(`Invalid anchor claim transition: ${claim.state} to ${requestedState}`);
+      const requestedState = checkAnchorUpdate(claim, ownerId, patch, now);
       if (patch.receipt && !this.batches.has(claim.batch_id) && !patch.manifest) throw new Error("Anchor receipt requires an immutable manifest");
       if (patch.manifest) this.saveBatchUnlocked({manifest: patch.manifest, claim_id: claim.claim_id, kind: claim.kind, state: "manifested", ...(patch.manifest_uri ? {manifest_uri: patch.manifest_uri} : {})});
       const batch = this.batches.get(claim.batch_id);
@@ -609,6 +622,7 @@ export class MemoryStore implements VoxStore {
         if (!batch) throw new Error("Anchor receipt requires an immutable manifest");
         this.saveBatchUnlocked({manifest: batch.manifest, claim_id: claim.claim_id, kind: claim.kind, state: requestedState, ...(batch.manifest_uri ? {manifest_uri: batch.manifest_uri} : {}), receipt: patch.receipt});
       }
+      claim.owner_id = ownerId;
       claim.state = requestedState;
       if (requestedState === "submitting") claim.attempts += 1;
       claim.updated_at = nowIso;
