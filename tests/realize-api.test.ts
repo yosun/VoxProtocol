@@ -144,6 +144,21 @@ describe("Realize API checkout integration", () => {
     expect(requestFulfillment).not.toHaveBeenCalled();
   });
 
+  it("honors Retry-After when a poll races a manual review hold", async () => {
+    const {record, store, request, getFulfillment} = await setup();
+    getFulfillment.mockImplementationOnce(async () => {
+      const latest = (await store.getRealizeCommission(record.commission.commission_id))!;
+      await store.updateRealizeCommission({...latest, commission: {...latest.commission, state: "MANUAL_REVIEW"}, failure_reason: "retain this review reason"}, latest.updated_at);
+      throw new RealizeProviderHttpError(429, 60_000);
+    });
+    const before = Date.now();
+    const response = await request(`/v1/realize/commissions/${encodeURIComponent(record.commission.commission_id)}`);
+    expect(response.body.commission.state).toBe("MANUAL_REVIEW");
+    const saved = await store.getRealizeCommission(record.commission.commission_id);
+    expect(Date.parse(saved!.provider_poll_not_before!) - before).toBeGreaterThanOrEqual(60_000);
+    expect(saved?.failure_reason).toBe("retain this review reason");
+  });
+
   it("holds an unbound legacy provider request instead of resubmitting it", async () => {
     const {record, store, request, getFulfillment, requestFulfillment} = await setup();
     const storedRequest = record.fulfillment_request!;

@@ -1208,6 +1208,34 @@ async function finalizeRealizeFulfillment(context: AppContext, current: RealizeC
   return processRealizeSettlement(context, saved);
 }
 
+function awaitingProviderResult(record: RealizeCommissionRecord, requestId: string): boolean {
+  return ["GENERATING", "MANUAL_REVIEW"].includes(record.commission.state) && !record.failure_evidence &&
+    record.commission.fulfillment_request_id === requestId && record.fulfillment_request?.fulfillment_request_id === requestId;
+}
+
+async function recordProviderObservation(context: AppContext, input: RealizeCommissionRecord, requestId: string, earlyFailure: boolean): Promise<RealizeCommissionRecord> {
+  const observedAt = new Date().toISOString();
+  const save = (current: RealizeCommissionRecord) => context.store.updateRealizeCommission(updatedRealizeCommission(current, {}, {
+    provider_terminal_observed_at: current.provider_terminal_observed_at ?? observedAt,
+    ...(earlyFailure && current.commission.state === "GENERATING" ? {
+      failure_reason: "provider reported failure before the generation deadline; awaiting signed terminal confirmation",
+      provider_poll_not_before: new Date(Math.max(Date.now() + 5_000, Date.parse(current.provider_poll_not_before ?? "") || 0)).toISOString()
+    } : {})
+  }), current.updated_at);
+  try { return await save(input); }
+  catch (error) {
+    // A poll lease can race this observation. Merge only onto the same request,
+    // preserving any competing resolution or acknowledgement already recorded.
+    const latest = await context.store.getRealizeCommission(input.commission.commission_id);
+    if (!latest) throw error;
+    if (!awaitingProviderResult(latest, requestId) || latest.provider_terminal_observed_at || latest.fulfillment_result) return latest;
+    try { return await save(latest); }
+    catch {
+      return markRealizeManualReview(context, latest, "provider response could not be recorded reliably", "provider_observation_unconfirmed", undefined, latest.updated_at);
+    }
+  }
+}
+
 async function handleRealizeFulfillmentResult(context: AppContext, record: RealizeCommissionRecord, rawResult: unknown, source: "signed_webhook" | "provider_status" | "create_response", suppliedPayloadHash?: string): Promise<RealizeCommissionRecord> {
   const result = FulfillmentResultV1Schema.parse(rawResult);
   let current = await context.store.getRealizeCommission(record.commission.commission_id) ?? record;
@@ -1230,9 +1258,7 @@ async function handleRealizeFulfillmentResult(context: AppContext, record: Reali
       const evidence: RealizeFailureEvidence = {source: source === "signed_webhook" ? "populi_signed_webhook" : "populi_post_deadline_status", fulfillment_request_id: result.fulfillment_request_id, observed_at: new Date().toISOString(), payload_hash: payloadHash, ...(result.error_code ? {error_code: result.error_code} : {})};
       return confirmRealizeFulfillmentFailure(context, current, result.error_message ?? result.error_code ?? "Populi generation failed", evidence);
     }
-    const updated = updatedRealizeCommission(current, {}, {provider_terminal_observed_at: current.provider_terminal_observed_at ?? new Date().toISOString(), failure_reason: "provider reported failure before the generation deadline; awaiting signed terminal confirmation", provider_poll_not_before: new Date(Date.now() + 5_000).toISOString()});
-    try { return await context.store.updateRealizeCommission(updated, current.updated_at); }
-    catch { return await context.store.getRealizeCommission(current.commission.commission_id) ?? current; }
+    return recordProviderObservation(context, current, result.fulfillment_request_id, true);
   }
   if (result.status !== "completed") {
     const pastDeadline = Boolean(current.fulfillment_deadline_at && Date.parse(current.fulfillment_deadline_at) <= Date.now());
@@ -1244,8 +1270,8 @@ async function handleRealizeFulfillmentResult(context: AppContext, record: Reali
   // Even an unavailable or invalid artifact proves that the provider knows the
   // request. A subsequent missing-job lookup must never trigger another POST.
   if (!current.fulfillment_result && !current.provider_terminal_observed_at) {
-    const observed = updatedRealizeCommission(current, {}, {provider_terminal_observed_at: new Date().toISOString()});
-    current = await context.store.updateRealizeCommission(observed, current.updated_at);
+    current = await recordProviderObservation(context, current, result.fulfillment_request_id, false);
+    if (!awaitingProviderResult(current, result.fulfillment_request_id) || (!current.fulfillment_result && !current.provider_terminal_observed_at)) return current;
   }
   return finalizeRealizeFulfillment(context, current, result);
 }
@@ -1457,11 +1483,13 @@ async function reconcileRealizeCommission(context: AppContext, record: RealizeCo
     } catch (error) {
       if (error instanceof RealizeProviderHttpError && error.status === 404 && error.code === "COMMISSION_NOT_FOUND") return recoverMissingRealizeFulfillment(context, current);
       const latest = await context.store.getRealizeCommission(current.commission.commission_id) ?? current;
-      if (latest.commission.state !== "GENERATING") return latest;
+      if (!awaitingProviderResult(latest, fulfillmentRequestId)) return latest;
       if (error instanceof RealizeProviderHttpError && [429, 503].includes(error.status)) {
-        if (latest.fulfillment_deadline_at && Date.parse(latest.fulfillment_deadline_at) <= Date.now()) return markRealizeManualReview(context, latest, "provider status could not be reconciled after the generation deadline", "provider_status_ambiguous_after_deadline", undefined, latest.updated_at);
-        return context.store.updateRealizeCommission(updatedRealizeCommission(latest, {}, {provider_poll_not_before: new Date(Date.now() + error.retryAfterMs).toISOString()}), latest.updated_at);
+        if (latest.commission.state === "GENERATING" && latest.fulfillment_deadline_at && Date.parse(latest.fulfillment_deadline_at) <= Date.now()) return markRealizeManualReview(context, latest, "provider status could not be reconciled after the generation deadline", "provider_status_ambiguous_after_deadline", undefined, latest.updated_at);
+        const retryAt = Math.max(Date.now() + error.retryAfterMs, Date.parse(latest.provider_poll_not_before ?? "") || 0);
+        return context.store.updateRealizeCommission(updatedRealizeCommission(latest, {}, {provider_poll_not_before: new Date(retryAt).toISOString()}), latest.updated_at);
       }
+      if (latest.commission.state !== "GENERATING") return latest;
       if (latest.fulfillment_deadline_at && Date.parse(latest.fulfillment_deadline_at) <= Date.now()) return markRealizeManualReview(context, latest, `provider status could not be reconciled after the generation deadline: ${errorMessage(error)}`, "provider_status_ambiguous_after_deadline", undefined, latest.updated_at);
       return context.store.updateRealizeCommission(updatedRealizeCommission(latest, {}, {failure_reason: errorMessage(error), provider_poll_not_before: new Date(Date.now() + 5_000).toISOString()}), latest.updated_at);
     }

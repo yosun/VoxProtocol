@@ -309,6 +309,30 @@ describe("durable provider submission recovery", () => {
     expect(await test.latest()).toMatchObject({commission: {state: "MANUAL_REVIEW", payment_state: "captured"}, resolution_reason: "provider_record_missing_after_acceptance"});
   });
 
+  it.each(["failed", "completed"] as const)("retains %s acknowledgement across a failed write followed by a missing-job lookup", async (status) => {
+    const test = await setup();
+    const save = test.store.updateRealizeCommission.bind(test.store);
+    let interrupted = false;
+    vi.spyOn(test.store, "updateRealizeCommission").mockImplementation(async (record, version) => {
+      if (record.provider_terminal_observed_at && !interrupted) {
+        interrupted = true;
+        if (status === "completed") {
+          const prior = (await test.latest())!;
+          await save({...prior, updated_at: new Date(Date.parse(version) + 1).toISOString()}, version);
+        } else throw new Error("transient write failure");
+      }
+      return save(record, version);
+    });
+    test.getFulfillment.mockResolvedValueOnce({...test.result, status, completed_at: new Date().toISOString(),
+      ...(status === "failed" ? {error_code: "GENERATION_PROVIDER_FAILED"} : {outputs: [{uri: "https://populi.example.test/result.mp4", media_type: "video/mp4", sha256: hash(""), byte_length: 0}]})});
+    await test.run();
+    expect(interrupted).toBe(true);
+    await test.permitPoll();
+    await test.run();
+    expect(test.requestFulfillment).not.toHaveBeenCalled();
+    expect(await test.latest()).toMatchObject({commission: {state: "MANUAL_REVIEW", payment_state: "captured"}, resolution_reason: "provider_record_missing_after_acceptance"});
+  });
+
   it("moves an unverified provider artifact after deadline to review without delivery or refund", async () => {
     const test = await setup(false, false, (record) => { record.fulfillment_deadline_at = new Date(Date.now() - 1000).toISOString(); });
     vi.stubGlobal("fetch", vi.fn(async () => new Response("bad", {headers: {"content-type": "video/mp4"}})));
