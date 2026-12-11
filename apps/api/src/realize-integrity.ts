@@ -10,7 +10,7 @@ export function assertImmutableRealizePaymentEvidence(current: RealizeCommission
   for (const field of [
     "payer_wallet", "payout_configuration_version", "direct_funding", "escrow_funding", "rights_reviewed_at",
     "funding_signature", "funding_network_id", "funding_verified_at", "funding_block_time", "funding_timing_status", "funded_at",
-    "provenance_record_id", "settlement_instruction", "held_payout_ids", "provider_submission_window"
+    "provenance_record_id", "settlement_instruction", "held_payout_ids", "provider_submission_window", "provider_terminal_observed_at"
   ] as const) immutable(current[field], next[field], `Realize ${field}`);
   if (!current.provider_submission_window && next.provider_submission_window &&
       (current.commission.state !== "DRAFT" || current.commission.quote_id || next.commission.state !== "QUOTED" || next.commission.quote_id !== next.provider_submission_window.quote_id)) {
