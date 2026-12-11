@@ -10,6 +10,8 @@ export class HttpError extends Error {
   }
 }
 
+export class DirectMessageConflict extends Error {}
+
 export class UsernameConflict extends Error {
   readonly username: string;
 

@@ -54,6 +54,20 @@ describe("publishing vertical slice", () => {
     expect(duplicateReaction.body.count).toBe(1);
   });
 
+  it("preserves client error status for malformed, oversized, and unsupported request bodies", async () => {
+    app = await buildApp({store: new MemoryStore()});
+    for (const [type, payload, status] of [
+      ["application/json", "{", 400],
+      ["application/json", "", 400],
+      ["application/json", JSON.stringify({text: "x".repeat(256 * 1024)}), 413],
+      ["application/xml", "<xml/>", 415]
+    ] as const) {
+      const response = await app.inject({method: "POST", url: "/v1/posts", headers: {"content-type": type}, payload});
+      expect(response.statusCode).toBe(status);
+      expect(response.json().code).toBe("invalid_request");
+    }
+  });
+
   it("rejects tampered signatures, malformed schema, and revoked keys", async () => {
     app = await buildApp({store: new MemoryStore(), instanceSecretKey: generateKeyPair(new Uint8Array(32).fill(11)).secretKey});
     const now = new Date().toISOString();

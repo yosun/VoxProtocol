@@ -1,6 +1,13 @@
 import type {DirectMessageHistoryPosition} from "./types.js";
 import {HttpError} from "./errors.js";
 
+// Match Firestore's composite order for history, cursors, and inbox previews.
+export function compareDirectMessages(left: DirectMessageHistoryPosition, right: DirectMessageHistoryPosition): number {
+  if (left.created_at !== right.created_at) return left.created_at < right.created_at ? -1 : 1;
+  if (left.message_id !== right.message_id) return left.message_id < right.message_id ? -1 : 1;
+  return 0;
+}
+
 export function encodeDirectMessageCursor(conversationId: string, position: DirectMessageHistoryPosition): string {
   return Buffer.from(JSON.stringify({conversation_id: conversationId, created_at: position.created_at, message_id: position.message_id})).toString("base64url");
 }

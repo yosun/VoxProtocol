@@ -10,7 +10,8 @@ import type {ProvenanceRecordV1, RealizeQuoteV1} from "@vox/protocol";
 import type {DistributionRewardV1, ReferralAttributionV1, RightsAuditEventV1, RightsRevenueAllocationV1, RightsRevenueEventV1} from "@vox/protocol";
 import type {RealizeCreatorPayoutConfigurationV1} from "./realize-engine.js";
 import {projectCharacterAccountTransaction, summarizeCharacterAccount, type CharacterAccountTransaction} from "./character-account.js";
-import {UsernameConflict} from "./errors.js";
+import {DirectMessageConflict, UsernameConflict} from "./errors.js";
+import {compareDirectMessages} from "./direct-message-pagination.js";
 import {canonicalUsername, isReservedUsername} from "./usernames.js";
 import {reserveRightsVersion, mergeRightsAcceptances} from "./rights-versions.js";
 import {assertImmutableRealizePaymentEvidence} from "./realize-integrity.js";
@@ -296,8 +297,8 @@ export class MemoryStore implements VoxStore {
     if (!this.directMessageConversations.has(conversationId)) return [];
     return [...this.directMessages.values()]
       .filter((message) => message.conversation_id === conversationId)
-      .filter((message) => !before || message.created_at < before.created_at || message.created_at === before.created_at && message.message_id < before.message_id)
-      .sort((left, right) => left.created_at.localeCompare(right.created_at) || left.message_id.localeCompare(right.message_id))
+      .filter((message) => !before || compareDirectMessages(message, before) < 0)
+      .sort(compareDirectMessages)
       .slice(-limit)
       .map(clone);
   }
@@ -306,16 +307,16 @@ export class MemoryStore implements VoxStore {
     return this.mutex.runExclusive(async () => {
       const existing = this.directMessages.get(message.message_id);
       if (existing) {
-        if (!equalCanonical({...existing, signature: "", created_at: "", signed_at: ""}, {...message, signature: "", created_at: "", signed_at: ""})) throw new Error("direct message id conflicts with existing content");
+        if (!equalCanonical({...existing, signature: "", created_at: "", signed_at: ""}, {...message, signature: "", created_at: "", signed_at: ""})) throw new DirectMessageConflict("direct message id conflicts with existing content");
         return {message: clone(existing), created: false};
       }
       for (const candidate of this.directMessages.values()) {
-        if (candidate.sender_id === message.sender_id && candidate.client_message_id === message.client_message_id) throw new Error("client_message_id has already been used for a different message");
+        if (candidate.sender_id === message.sender_id && candidate.client_message_id === message.client_message_id) throw new DirectMessageConflict("client_message_id has already been used for a different message");
       }
       const current = this.directMessageConversations.get(conversation.conversation_id);
-      if (current && (current.participants[0] !== conversation.participants[0] || current.participants[1] !== conversation.participants[1])) throw new Error("direct message conversation participants conflict");
+      if (current && (current.participants[0] !== conversation.participants[0] || current.participants[1] !== conversation.participants[1])) throw new DirectMessageConflict("direct message conversation participants conflict");
       this.directMessages.set(message.message_id, clone(message));
-      this.directMessageConversations.set(conversation.conversation_id, clone(!current || conversation.updated_at >= current.updated_at ? conversation : current));
+      this.directMessageConversations.set(conversation.conversation_id, clone(!current || compareDirectMessages(conversation.last_message, current.last_message) > 0 ? conversation : current));
       await this.afterMutation();
       return {message: clone(message), created: true};
     });

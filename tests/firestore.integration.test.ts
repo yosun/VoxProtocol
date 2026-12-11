@@ -126,6 +126,12 @@ firestoreDescribe("Firestore emulator transactional integration", () => {
     expect((await second.createDirectMessage(accepted.conversation, {...accepted.message, created_at: new Date(Date.now() + 1000).toISOString(), signed_at: now(), signature: "retry"})).created).toBe(false);
     await expect(first.createDirectMessage(accepted.conversation, {...accepted.message, text: "Conflicting content"})).rejects.toThrow("conflicts");
 
+    const sameTime = [input(accepted.message.recipient_id, randomUUID()), input(accepted.message.recipient_id, randomUUID())]
+      .sort((a, b) => b.message.message_id.localeCompare(a.message.message_id));
+    for (const item of sameTime) await second.createDirectMessage(item.conversation, item.message);
+    const [last] = await first.listDirectMessages(accepted.conversation.conversation_id, 1);
+    expect((await second.getDirectMessageConversation(accepted.conversation.conversation_id))?.last_message.message_id).toBe(last!.message_id);
+
     async function legacy(recipient: string, client: string) {
       const item = input(recipient, client);
       const ref = database.collection("vox_direct_message_conversations").doc(item.conversation.conversation_id);

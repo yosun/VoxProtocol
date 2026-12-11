@@ -70,6 +70,18 @@ describe("direct-message history and sender idempotency", () => {
     expect((await app!.inject({url: actualCursorPath, headers: auth(actualCursorPath, carol)})).statusCode).toBe(404);
   });
 
+  it("matches the inbox preview to the newest history entry even when equal-time writes arrive out of order", async () => {
+    const {store} = await setup();
+    const timestamp = new Date().toISOString();
+    for (const index of [2, 1]) {
+      const item = message(index, timestamp);
+      await store.createDirectMessage(conversation(item), item);
+    }
+    const [latest] = await store.listDirectMessages(conversationId, 1);
+    const [inbox] = await store.listDirectMessageConversations(senderId, 1);
+    expect(inbox!.last_message.message_id).toBe(latest!.message_id);
+  });
+
   it("keeps one sender/client ID across retries, changed recipients, and concurrent sends", async () => {
     const {api} = await setup();
     const body = {recipient_id: recipientId, client_message_id: randomUUID(), created_at: new Date().toISOString(), text: "Only one accepted message", attachments: []};

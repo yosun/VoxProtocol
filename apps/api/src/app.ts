@@ -1,4 +1,4 @@
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, { errorCodes, type FastifyInstance } from "fastify";
 import {isFullyAllocated} from "./realize-allocation.js";
 import {isIP} from "node:net";
 import cors from "@fastify/cors";
@@ -84,14 +84,14 @@ import { buildMerkleBatch, proofForManifest, verifyManifest } from "@vox/merkle"
 import { MockMediaProvider, MediaStyleSchema } from "@vox/media-provider";
 import { verifyFinalizedUsdcTransfer, isValidSolanaAddress, isSolanaTransactionSignature } from "@vox/solana";
 import { domainHash, utf8 } from "@vox/protocol";
-import { dependencyHttpError, HttpError, UsernameConflict } from "./errors.js";
+import { dependencyHttpError, DirectMessageConflict, HttpError, UsernameConflict } from "./errors.js";
 import { decodeCursor, encodeCursor } from "./cursor.js";
 import { FileStore, MemoryStore } from "./store.js";
 import { createDefaultAvatarAssetStore, type AvatarAssetStore } from "./avatar-store.js";
 import { createDefaultDirectMessageMediaStore, type DirectMessageMediaStore } from "./direct-message-media-store.js";
 import { AVATAR_MAX_UPLOAD_BYTES, processAvatar } from "./avatar-processing.js";
 import { KeyHistoryConflict } from "./key-history.js";
-import type {AgentProfileRecord, AnchorBatchRecord, AnchorClaimPatch, AvatarAssetReference, CommissionRequestEvent, CommissionRequestRecord, FeedPage, FollowRecord, PaymentRecord, QuoteRecord, RealizationRecord, RealizeCommissionRecord, RealizeFailureEvidence, RealizeRefundApproval, RealizeResolutionAuditEvent, RightsAgreementRecord, StoredPost, VoxStore} from "./types.js";
+import type {AgentProfileRecord, AnchorBatchRecord, AnchorClaimPatch, AvatarAssetReference, CommissionRequestEvent, CommissionRequestRecord, DirectMessageAttachment, FeedPage, FollowRecord, PaymentRecord, QuoteRecord, RealizationRecord, RealizeCommissionRecord, RealizeFailureEvidence, RealizeRefundApproval, RealizeResolutionAuditEvent, RightsAgreementRecord, StoredPost, VoxStore} from "./types.js";
 import { verifyProofBundle, type ProofBundle } from "./verifier.js";
 import { AsyncMutex } from "./mutex.js";
 import {ConversationConflict, registerConversationRoutes, validateConversationPost} from "./conversations.js";
@@ -153,9 +153,9 @@ const DirectMessageRequestSchema = z.object({
   text: z.string().max(DIRECT_MESSAGE_MAX_TEXT_LENGTH),
   attachments: z.array(DirectMessageAttachmentSchema).max(DIRECT_MESSAGE_MAX_ATTACHMENTS),
   source_post_id: z.string().regex(/^vox:post:[0-9a-f]{64}$/).optional(),
-  bid_amount_usdc_atomic: z.string().regex(/^[1-9][0-9]{0,10}$/).optional()
+  bid_amount_usdc_atomic: z.string().regex(/^[1-9][0-9]{0,10}$/)
+    .pipe(z.string().refine((value) => BigInt(value) <= 10_000_000_000n, "bid exceeds the 10,000 USDC limit")).optional()
 }).strict().superRefine((message, context) => {
-  if (message.bid_amount_usdc_atomic && BigInt(message.bid_amount_usdc_atomic) > 10_000_000_000n) context.addIssue({code: "custom", path: ["bid_amount_usdc_atomic"], message: "bid exceeds the 10,000 USDC limit"});
   if (message.text.trim().length === 0 && message.attachments.length === 0) context.addIssue({code: "custom", path: ["text"], message: "a message needs text or an attachment"});
   if (message.attachments.reduce((total, attachment) => total + attachment.byte_length, 0) > DIRECT_MESSAGE_MAX_MEDIA_BYTES) context.addIssue({code: "custom", path: ["attachments"], message: "attachments exceed the 25 MB message limit"});
   if (new Set(message.attachments.map((attachment) => attachment.asset_hash)).size !== message.attachments.length) context.addIssue({code: "custom", path: ["attachments"], message: "duplicate attachments are not allowed"});
@@ -1627,6 +1627,11 @@ async function checkDirectMessageSendRateLimit(context: AppContext, principalId:
   });
 }
 
+function matchesDirectMessageMedia(attachment: DirectMessageAttachment, stored: {mediaType: string; bytes: Buffer}): boolean {
+  return stored.bytes.byteLength === attachment.byte_length && stored.mediaType === attachment.media_type
+    && createHash("sha256").update(stored.bytes).digest("hex") === attachment.asset_hash;
+}
+
 function directMessageConversationId(firstHumanId: string, secondHumanId: string): string {
   const participants = [firstHumanId, secondHumanId].sort();
   return `vox:dm:${createHash("sha256").update(participants.join("\0")).digest("hex")}`;
@@ -1683,6 +1688,11 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   let nextRateLimitCleanup = 0;
   app.addHook("onRequest", async (request, reply) => {
     reply.header("x-request-id", request.id);
+    // Signed API calls use custom headers, so a URL alone cannot identify the viewer.
+    const route = request.routeOptions.url;
+    if (route && /^\/v1\/(?:me|dm|follows|internal|realize\/commissions)(?:\/|$)/.test(route)) {
+      reply.header("cache-control", "private, no-store");
+    }
     const now = Date.now();
     if (now >= nextRateLimitCleanup) {
       for (const [address, window] of requestCounts) {
@@ -1701,6 +1711,11 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
 
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof HttpError || error instanceof CheckoutRpcError) return reply.code(error.statusCode).send({error: error.message, code: error.code});
+    if (error instanceof errorCodes.FST_ERR_CTP_BODY_TOO_LARGE || error instanceof errorCodes.FST_ERR_CTP_INVALID_MEDIA_TYPE ||
+        error instanceof errorCodes.FST_ERR_CTP_INVALID_CONTENT_LENGTH || error instanceof errorCodes.FST_ERR_CTP_EMPTY_JSON_BODY ||
+        error instanceof errorCodes.FST_ERR_CTP_INVALID_JSON_BODY) {
+      return reply.code(error.statusCode ?? 400).send({error: error.message, code: "invalid_request"});
+    }
     if ((error as {validation?: unknown}).validation) return reply.code(400).send({error: errorMessage(error), code: "invalid_request"});
     const dependency = dependencyHttpError(error);
     if (dependency) {
@@ -2027,7 +2042,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     const verifiedAttachments = await Promise.all(body.attachments.map(async (attachment) => {
       if (!await context.directMessageMediaStore.canAttach(attachment.asset_hash, senderId)) throw new HttpError(403, "dm_attachment_forbidden", "upload an attachment from this account before sharing it");
       const stored = await context.directMessageMediaStore.get(attachment.asset_hash);
-      if (!stored || stored.bytes.byteLength !== attachment.byte_length || stored.mediaType !== attachment.media_type || createHash("sha256").update(stored.bytes).digest("hex") !== attachment.asset_hash) {
+      if (!stored || !matchesDirectMessageMedia(attachment, stored)) {
         throw new HttpError(400, "dm_attachment_unavailable", "an attachment is missing or does not match its signed metadata");
       }
       return attachment;
@@ -2067,8 +2082,8 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
       const result = await context.store.createDirectMessage(conversation, message);
       return reply.code(result.created ? 201 : 200).send(result.message);
     } catch (error) {
-      if (error instanceof HttpError) throw error;
-      throw new HttpError(409, "dm_message_conflict", errorMessage(error));
+      if (error instanceof DirectMessageConflict) throw new HttpError(409, "dm_message_conflict", error.message);
+      throw error;
     }
   });
 
@@ -2101,25 +2116,25 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     const principalId = await authorizeDirectMessagePrincipal(context, request.headers as Record<string, unknown>, "GET", path);
     const conversation = await context.store.getDirectMessageConversation(query.data.conversation_id);
     if (!conversation || !conversation.participants.includes(principalId)) throw new HttpError(404, "dm_media_not_found", "media not found");
-    let sharedInConversation = false;
+    let attachment: DirectMessageAttachment | undefined;
     if (query.data.message_id) {
       const message = await context.store.getDirectMessage(conversation.conversation_id, query.data.message_id);
-      sharedInConversation = message?.attachments.some((attachment) => attachment.asset_hash === hash) ?? false;
+      attachment = message?.attachments.find((item) => item.asset_hash === hash);
     } else {
       // Retain older clients' URLs without limiting reads to the latest 1,000
       // messages. Current clients provide message_id for a single record read.
       let before: {created_at: string; message_id: string} | undefined;
-      while (!sharedInConversation) {
+      while (!attachment) {
         const page = await context.store.listDirectMessages(conversation.conversation_id, 1000, before);
-        sharedInConversation = page.some((message) => message.attachments.some((attachment) => attachment.asset_hash === hash));
-        if (page.length < 1000 || sharedInConversation) break;
+        attachment = page.flatMap((message) => message.attachments).find((item) => item.asset_hash === hash);
+        if (page.length < 1000 || attachment) break;
         before = page[0];
       }
     }
-    if (!sharedInConversation) throw new HttpError(404, "dm_media_not_found", "media not found");
+    if (!attachment) throw new HttpError(404, "dm_media_not_found", "media not found");
     const media = await context.directMessageMediaStore.get(hash);
-    if (!media) throw new HttpError(404, "dm_media_not_found", "media not found");
-    return reply.type(media.mediaType).header("cache-control", "private, no-store").header("x-content-type-options", "nosniff").send(media.bytes);
+    if (!media || !matchesDirectMessageMedia(attachment, media)) throw new HttpError(404, "dm_media_not_found", "media not found");
+    return reply.type(media.mediaType).header("x-content-type-options", "nosniff").send(media.bytes);
   });
 
   app.get("/v1/profiles/:type/:id/follow-stats", async (request, reply) => {

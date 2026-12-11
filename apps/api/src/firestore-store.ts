@@ -19,7 +19,8 @@ function normalizeFollowRecord(record: FollowRecord): FollowRecord {
   const followerType = record.follower_type ?? (record.follower_id.startsWith("vox:agent:") ? "agent" : "human");
   return {...record, follower_type: followerType};
 }
-import {UsernameConflict} from "./errors.js";
+import {DirectMessageConflict, UsernameConflict} from "./errors.js";
+import {compareDirectMessages} from "./direct-message-pagination.js";
 import {checkAnchorUpdate, registrationUsername, registrationWithoutUsername} from "./store.js";
 
 interface FirestoreStoreOptions {
@@ -365,22 +366,22 @@ export class FirestoreStore implements VoxStore {
     return this.db.runTransaction(async (transaction) => {
       const [conversationSnapshot, messageSnapshot, reservationSnapshot] = await Promise.all([transaction.get(conversationRef), transaction.get(messageRef), transaction.get(reservationRef)]);
       const reservation = reservationSnapshot.exists ? reservationSnapshot.data() as {conversation_id: string; message_id: string} : undefined;
-      if (reservation && (reservation.conversation_id !== message.conversation_id || reservation.message_id !== message.message_id)) throw new Error("client_message_id has already been used for a different message");
+      if (reservation && (reservation.conversation_id !== message.conversation_id || reservation.message_id !== message.message_id)) throw new DirectMessageConflict("client_message_id has already been used for a different message");
       if (reservation && !messageSnapshot.exists) throw new Error("direct message idempotency reservation points to a missing message");
       // Older deployments stored IDs only underneath each conversation. Use an
       // indexed exact lookup before reserving a new global sender/client ID.
       // Two matches are already a conflict; no history scan or truncation is used.
       const legacy = !reservation ? await transaction.get(this.db.collectionGroup("messages").where("sender_id", "==", message.sender_id).where("client_message_id", "==", message.client_message_id).limit(2)) : undefined;
-      if (legacy && (legacy.size > 1 || legacy.docs.some((document) => document.ref.path !== messageRef.path))) throw new Error("client_message_id has already been used for a different message");
+      if (legacy && (legacy.size > 1 || legacy.docs.some((document) => document.ref.path !== messageRef.path))) throw new DirectMessageConflict("client_message_id has already been used for a different message");
       if (messageSnapshot.exists) {
         const existing = messageSnapshot.data() as DirectMessageRecord;
-        if (!canonicalEqual({...existing, signature: "", created_at: "", signed_at: ""}, {...message, signature: "", created_at: "", signed_at: ""})) throw new Error("direct message id conflicts with existing content");
+        if (!canonicalEqual({...existing, signature: "", created_at: "", signed_at: ""}, {...message, signature: "", created_at: "", signed_at: ""})) throw new DirectMessageConflict("direct message id conflicts with existing content");
         if (!reservation) transaction.create(reservationRef, {sender_id: message.sender_id, client_message_id: message.client_message_id, conversation_id: message.conversation_id, message_id: message.message_id});
         return {message: existing, created: false};
       }
       const current = conversationSnapshot.exists ? conversationSnapshot.data() as DirectMessageConversationRecord : undefined;
-      if (current && (current.participants[0] !== conversation.participants[0] || current.participants[1] !== conversation.participants[1])) throw new Error("direct message conversation participants conflict");
-      const nextConversation = !current || conversation.updated_at >= current.updated_at ? conversation : current;
+      if (current && (current.participants[0] !== conversation.participants[0] || current.participants[1] !== conversation.participants[1])) throw new DirectMessageConflict("direct message conversation participants conflict");
+      const nextConversation = !current || compareDirectMessages(conversation.last_message, current.last_message) > 0 ? conversation : current;
       transaction.create(messageRef, message);
       transaction.create(reservationRef, {sender_id: message.sender_id, client_message_id: message.client_message_id, conversation_id: message.conversation_id, message_id: message.message_id});
       transaction.set(conversationRef, nextConversation);

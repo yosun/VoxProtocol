@@ -1,4 +1,4 @@
-import {afterEach, describe, expect, it} from "vitest";
+import {afterEach, describe, expect, it, vi} from "vitest";
 import {createHash, randomUUID} from "node:crypto";
 import {createAgent, createHuman} from "@vox/identity";
 import {parseSecretKey, signAgentDirectMessageRequest, signRealizeClientRequest} from "@vox/protocol";
@@ -41,6 +41,73 @@ async function send(sender: Principal, recipient: Principal, attachment: Awaited
 }
 
 describe("private direct-message attachments", () => {
+  it("keeps signed inbox, message history, and errors out of caches", async () => {
+    app = await buildApp({store: new MemoryStore(), directMessageMediaStore: new MemoryDirectMessageMediaStore()});
+    const sender = await register(41, "human");
+    const recipient = await register(42);
+    const delivered = await send(sender, recipient, await upload(sender, Buffer.from("Shared bytes")));
+    expect(delivered.statusCode).toBe(201);
+    expect(delivered.headers["cache-control"]).toBe("private, no-store");
+    for (const path of ["/v1/dm/conversations", `/v1/dm/conversations/${delivered.json().conversation_id}/messages`]) {
+      const response = await app.inject({url: path, headers: headers(recipient, "GET", path)});
+      expect(response.statusCode).toBe(200);
+      expect(response.json().items).toHaveLength(1);
+      expect(response.headers["cache-control"]).toBe("private, no-store");
+      const anonymous = await app.inject({url: path});
+      expect(anonymous.statusCode).toBe(401);
+      expect(anonymous.headers["cache-control"]).toBe("private, no-store");
+    }
+  });
+
+  it("checks downloaded media against the signed attachment on current and legacy links", async () => {
+    const media = new MemoryDirectMessageMediaStore();
+    app = await buildApp({store: new MemoryStore(), directMessageMediaStore: media});
+    const sender = await register(43);
+    const recipient = await register(44, "human");
+    const bytes = Buffer.from("Original");
+    const attachment = await upload(sender, bytes);
+    const delivered = await send(sender, recipient, attachment);
+    const {conversation_id, message_id} = delivered.json();
+    const path = `/v1/dm/media/${attachment.asset_hash}?conversation_id=${encodeURIComponent(conversation_id)}`;
+    const read = vi.spyOn(media, "get");
+    for (const url of [path, `${path}&message_id=${encodeURIComponent(message_id)}`]) {
+      for (const corrupted of [{bytes: Buffer.from("Replaced"), mediaType: "image/png"}, {bytes, mediaType: "image/gif"}]) {
+        read.mockResolvedValueOnce(corrupted);
+        const response = await app.inject({url, headers: headers(recipient, "GET", url)});
+        expect(response.statusCode).toBe(404);
+        expect(response.json().code).toBe("dm_media_not_found");
+      }
+    }
+  });
+
+  it("reports storage failures without disclosing database details or claiming an ID conflict", async () => {
+    const store = new MemoryStore();
+    app = await buildApp({store, directMessageMediaStore: new MemoryDirectMessageMediaStore()});
+    const sender = await register(45);
+    const recipient = await register(46);
+    const attachment = await upload(sender, Buffer.from("Message attachment"));
+    const write = vi.spyOn(store, "createDirectMessage");
+    write.mockRejectedValueOnce(Object.assign(new Error("internal index URI"), {code: 9}));
+    const unavailable = await send(sender, recipient, attachment);
+    expect(unavailable.statusCode).toBe(503);
+    expect(unavailable.json().code).toBe("storage_query_unavailable");
+    expect(unavailable.body).not.toContain("internal index URI");
+    write.mockRejectedValueOnce(new Error("internal file name"));
+    const unexpected = await send(sender, recipient, attachment);
+    expect(unexpected.statusCode).toBe(500);
+    expect(unexpected.body).not.toContain("internal file name");
+  });
+
+  it("rejects malformed and out-of-range bids as invalid requests", async () => {
+    app = await buildApp({store: new MemoryStore()});
+    for (const bid_amount_usdc_atomic of ["invalid", "10000000001"]) {
+      const payload = {recipient_id: `vox:agent:${"a".repeat(43)}`, client_message_id: randomUUID(), created_at: new Date().toISOString(), text: "A bid", attachments: [], bid_amount_usdc_atomic};
+      const response = await app.inject({method: "POST", url: "/v1/dm/messages", payload});
+      expect(response.statusCode).toBe(400);
+      expect(response.json().code).toBe("invalid_request");
+    }
+  });
+
   it("requires an upload by the sender before attaching a known hash to another conversation", async () => {
     app = await buildApp({store: new MemoryStore(), directMessageMediaStore: new MemoryDirectMessageMediaStore()});
     const owner = await register(31, "human");
