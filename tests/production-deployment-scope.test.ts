@@ -1,4 +1,4 @@
-import {execFileSync} from "node:child_process";
+import {execFileSync, spawnSync} from "node:child_process";
 import {mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
@@ -14,6 +14,12 @@ function classify(args: string[], cwd?: string): Record<string, string> {
 }
 
 describe("production release scope", () => {
+  it("rejects inherited property names as release profiles", () => {
+    const result = spawnSync(process.execPath, [classifier, "--release-profile", "constructor"], {encoding: "utf8"});
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("Unknown production release profile");
+  });
+
   it.each([
     "apps/api/src/nft.ts",
     "apps/api/src/character-account.ts",
@@ -52,7 +58,7 @@ describe("production release scope", () => {
     expect(workflow.on.workflow_dispatch.inputs.release_profile.options).toContain("automatic-production");
   });
 
-  it("classifies removal of runtime source instead of silently omitting it", () => {
+  it.each(["delete", "move"])("classifies a runtime source %s even when it leaves the application tree", (operation) => {
     const directory = mkdtempSync(join(tmpdir(), "vox-scope-test-"));
     const git = (...args: string[]) => execFileSync("git", ["-C", directory, ...args], {encoding: "utf8", stdio: ["ignore", "pipe", "pipe"]}).trim();
     try {
@@ -64,10 +70,11 @@ describe("production release scope", () => {
       git("add", ".");
       git("commit", "--quiet", "-m", "Initial runtime");
       const base = git("rev-parse", "HEAD");
-      git("rm", "apps/api/src/nft.ts");
+      if (operation === "move") git("mv", "apps/api/src/nft.ts", "retired.ts");
+      else git("rm", "apps/api/src/nft.ts");
       git("commit", "--quiet", "-m", "Remove runtime");
       const head = git("rev-parse", "HEAD");
-      expect(classify([base, head], directory)).toMatchObject({changed_files: "1", sensitive: "true", deploy_api: "true", deploy_reconcile: "true"});
+      expect(classify([base, head], directory)).toMatchObject({changed_files: operation === "move" ? "2" : "1", sensitive: "true", deploy_api: "true", deploy_reconcile: "true"});
     } finally {
       rmSync(directory, {recursive: true, force: true});
     }
