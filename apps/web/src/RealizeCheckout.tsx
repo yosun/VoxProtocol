@@ -530,17 +530,18 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
     && !(commissionStatus.commission.state === "COMPLETED" && commissionStatus.settlement_status === "allocated");
   useEffect(() => {
     if (busy || restoringCommission || !identity || !commissionId || !shouldPoll) return;
-    let active = true;
+    // Reaching a terminal status stops the timer, but the last request can
+    // still fail while checking rights or provenance for the current order.
     let inFlight = false;
     const generation = pollGeneration.current;
     const timer = window.setInterval(() => {
       if (inFlight || generation !== pollGeneration.current) return;
       inFlight = true;
       void refreshStatus(commissionId, identity, generation)
-        .catch((reason: unknown) => { if (active && generation === pollGeneration.current) setTrackingError(checkoutError(reason)); })
+        .catch((reason: unknown) => { if (generation === pollGeneration.current) setTrackingError(checkoutError(reason)); })
         .finally(() => { inFlight = false; });
     }, 3_000);
-    return () => { active = false; window.clearInterval(timer); };
+    return () => window.clearInterval(timer);
   }, [identity, commissionId, shouldPoll, refreshStatus, busy, restoringCommission]);
 
   function invalidateQuote(): void {

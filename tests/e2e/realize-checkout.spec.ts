@@ -1653,3 +1653,25 @@ test("a delayed status poll cannot replace a new quote for the same source", asy
   await expect(dialog.getByText(/The creator or video details changed/)).toHaveCount(0);
   expect(state.fundCalls).toHaveLength(0);
 });
+
+test("reports a late provenance failure even after the last poll delivers a settled order", async ({page}) => {
+  const state = await installMocks(page);
+  await page.clock.install();
+  await page.goto("/");
+  await page.getByRole("button", {name: "Realize by post"}).click();
+  const dialog = page.getByRole("dialog", {name: "Realize commission checkout"});
+  await dialog.getByRole("button", {name: "Get my price"}).click();
+  await expect(dialog.getByText("✓ Price verified", {exact: true})).toBeVisible();
+
+  let provenance: Route | undefined;
+  await page.route("**/v1/realize/provenance/*", (route) => { provenance = route; });
+  // The order finished in another tab. Its last status read still has to verify the record.
+  state.funded = true;
+  state.commission = {...state.commission, state: "SETTLED", payment_state: "settled", fulfillment_state: "completed", accepted_quote_hash: state.quote!.canonical_quote_hash};
+  await page.clock.fastForward(3_100);
+  await expect(dialog.getByRole("heading", {name: "Your creation is ready and settled"})).toBeVisible();
+  await expect.poll(() => !!provenance).toBe(true);
+  await json(provenance!, {code: "temporarily_unavailable", error: "Provenance is unavailable"}, 503);
+  await expect(dialog.getByRole("status").filter({hasText: "Provenance is unavailable"})).toBeVisible();
+  await expect(dialog.getByText("Signed provenance verified")).toHaveCount(0);
+});
