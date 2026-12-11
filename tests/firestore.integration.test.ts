@@ -126,6 +126,12 @@ firestoreDescribe("Firestore emulator transactional integration", () => {
     expect((await second.createDirectMessage(accepted.conversation, {...accepted.message, created_at: new Date(Date.now() + 1000).toISOString(), signed_at: now(), signature: "retry"})).created).toBe(false);
     await expect(first.createDirectMessage(accepted.conversation, {...accepted.message, text: "Conflicting content"})).rejects.toThrow("conflicts");
 
+    const sameTime = [input(accepted.message.recipient_id, randomUUID()), input(accepted.message.recipient_id, randomUUID())]
+      .sort((a, b) => b.message.message_id.localeCompare(a.message.message_id));
+    for (const item of sameTime) await second.createDirectMessage(item.conversation, item.message);
+    const [last] = await first.listDirectMessages(accepted.conversation.conversation_id, 1);
+    expect((await second.getDirectMessageConversation(accepted.conversation.conversation_id))?.last_message.message_id).toBe(last!.message_id);
+
     async function legacy(recipient: string, client: string) {
       const item = input(recipient, client);
       const ref = database.collection("vox_direct_message_conversations").doc(item.conversation.conversation_id);
@@ -293,6 +299,14 @@ firestoreDescribe("Firestore emulator transactional integration", () => {
     const recovered = await secondStore.claimAnchorCandidates({...claimInput, owner_id: "emulator-worker-recovery"});
     expect(recovered?.claim.claim_id).toBe(claimed.claim.claim_id);
     expect(recovered?.claim.owner_id).toBe("emulator-worker-recovery");
+    const {claim_id, owner_id} = recovered!.claim;
+    await secondStore.updateAnchorClaim(claim_id, owner_id, {state: "manifested"});
+    // Concurrent Cloud Run requests on one revision can share an owner ID.
+    const submissions = await Promise.allSettled([firstStore, secondStore].map((store) =>
+      store.updateAnchorClaim(claim_id, owner_id, {state: "submitting", lease_seconds: 60})));
+    expect(submissions.filter((entry) => entry.status === "fulfilled")).toHaveLength(1);
+    expect((await firstStore.getAnchorClaim(claim_id))?.claim.attempts).toBe(1);
+    expect(await secondStore.claimAnchorCandidates({...claimInput, owner_id})).toBeUndefined();
     const cleanup = database.batch();
     for (const ref of archivedRefs) cleanup.delete(ref);
     await cleanup.commit();

@@ -1,4 +1,4 @@
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, { errorCodes, type FastifyInstance } from "fastify";
 import {isFullyAllocated} from "./realize-allocation.js";
 import {isIP} from "node:net";
 import cors from "@fastify/cors";
@@ -84,14 +84,14 @@ import { buildMerkleBatch, proofForManifest, verifyManifest } from "@vox/merkle"
 import { MockMediaProvider, MediaStyleSchema } from "@vox/media-provider";
 import { verifyFinalizedUsdcTransfer, isValidSolanaAddress, isSolanaTransactionSignature } from "@vox/solana";
 import { domainHash, utf8 } from "@vox/protocol";
-import { dependencyHttpError, HttpError, UsernameConflict } from "./errors.js";
+import { dependencyHttpError, DirectMessageConflict, HttpError, UsernameConflict } from "./errors.js";
 import { decodeCursor, encodeCursor } from "./cursor.js";
 import { FileStore, MemoryStore } from "./store.js";
 import { createDefaultAvatarAssetStore, type AvatarAssetStore } from "./avatar-store.js";
 import { createDefaultDirectMessageMediaStore, type DirectMessageMediaStore } from "./direct-message-media-store.js";
 import { AVATAR_MAX_UPLOAD_BYTES, processAvatar } from "./avatar-processing.js";
 import { KeyHistoryConflict } from "./key-history.js";
-import type {AgentProfileRecord, AnchorBatchRecord, AnchorClaimPatch, AvatarAssetReference, CommissionRequestEvent, CommissionRequestRecord, FeedPage, FollowRecord, PaymentRecord, QuoteRecord, RealizationRecord, RealizeCommissionRecord, RealizeFailureEvidence, RealizeRefundApproval, RealizeResolutionAuditEvent, RightsAgreementRecord, StoredPost, VoxStore} from "./types.js";
+import type {AgentProfileRecord, AnchorBatchRecord, AnchorClaimPatch, AvatarAssetReference, CommissionRequestEvent, CommissionRequestRecord, DirectMessageAttachment, FeedPage, FollowRecord, PaymentRecord, QuoteRecord, RealizationRecord, RealizeCommissionRecord, RealizeFailureEvidence, RealizeRefundApproval, RealizeResolutionAuditEvent, RightsAgreementRecord, StoredPost, VoxStore} from "./types.js";
 import { verifyProofBundle, type ProofBundle } from "./verifier.js";
 import { AsyncMutex } from "./mutex.js";
 import {ConversationConflict, registerConversationRoutes, validateConversationPost} from "./conversations.js";
@@ -153,9 +153,9 @@ const DirectMessageRequestSchema = z.object({
   text: z.string().max(DIRECT_MESSAGE_MAX_TEXT_LENGTH),
   attachments: z.array(DirectMessageAttachmentSchema).max(DIRECT_MESSAGE_MAX_ATTACHMENTS),
   source_post_id: z.string().regex(/^vox:post:[0-9a-f]{64}$/).optional(),
-  bid_amount_usdc_atomic: z.string().regex(/^[1-9][0-9]{0,10}$/).optional()
+  bid_amount_usdc_atomic: z.string().regex(/^[1-9][0-9]{0,10}$/)
+    .pipe(z.string().refine((value) => BigInt(value) <= 10_000_000_000n, "bid exceeds the 10,000 USDC limit")).optional()
 }).strict().superRefine((message, context) => {
-  if (message.bid_amount_usdc_atomic && BigInt(message.bid_amount_usdc_atomic) > 10_000_000_000n) context.addIssue({code: "custom", path: ["bid_amount_usdc_atomic"], message: "bid exceeds the 10,000 USDC limit"});
   if (message.text.trim().length === 0 && message.attachments.length === 0) context.addIssue({code: "custom", path: ["text"], message: "a message needs text or an attachment"});
   if (message.attachments.reduce((total, attachment) => total + attachment.byte_length, 0) > DIRECT_MESSAGE_MAX_MEDIA_BYTES) context.addIssue({code: "custom", path: ["attachments"], message: "attachments exceed the 25 MB message limit"});
   if (new Set(message.attachments.map((attachment) => attachment.asset_hash)).size !== message.attachments.length) context.addIssue({code: "custom", path: ["attachments"], message: "duplicate attachments are not allowed"});
@@ -765,11 +765,20 @@ async function realizeFundingResponse(context: AppContext, record: RealizeCommis
   return record.direct_funding;
 }
 
+function customerFulfillment(record: RealizeCommissionRecord) {
+  const result = record.fulfillment_result;
+  if (!result) return {};
+  // Older orders can contain provider preview URLs that were never verified.
+  if (result.status !== "completed") return {fulfillment_result: {...result, outputs: []}};
+  return ["COMPLETED", "SETTLED"].includes(record.commission.state) ? {fulfillment_result: result} : {};
+}
+
 async function verifyRealizeOutput(configuration: RealizeCreatorPayoutConfigurationV1, output: {uri: string; media_type: string; sha256: string; byte_length: number}): Promise<void> {
   const url = new URL(output.uri);
   const providerHost = new URL(configuration.populi_api_base_url).hostname.toLowerCase();
   const allowedHosts = new Set([providerHost, ...configuration.artifact_hosts.map((host) => host.toLowerCase())]);
   if (!allowedHosts.has(url.hostname.toLowerCase()) || url.username || url.password || url.hash || url.protocol !== "https:" && !(process.env.NODE_ENV !== "production" && url.protocol === "http:" && ["localhost", "127.0.0.1", "::1"].includes(url.hostname))) throw new Error("Fulfillment output URI is outside the configured provider artifact hosts");
+  if (output.byte_length === 0) throw new Error("Fulfillment artifact is empty");
   if (output.byte_length > configuration.max_artifact_bytes) throw new Error("Fulfillment output exceeds the configured artifact size limit");
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 30_000);
@@ -1199,6 +1208,34 @@ async function finalizeRealizeFulfillment(context: AppContext, current: RealizeC
   return processRealizeSettlement(context, saved);
 }
 
+function awaitingProviderResult(record: RealizeCommissionRecord, requestId: string): boolean {
+  return ["GENERATING", "MANUAL_REVIEW"].includes(record.commission.state) && !record.failure_evidence &&
+    record.commission.fulfillment_request_id === requestId && record.fulfillment_request?.fulfillment_request_id === requestId;
+}
+
+async function recordProviderObservation(context: AppContext, input: RealizeCommissionRecord, requestId: string, earlyFailure: boolean): Promise<RealizeCommissionRecord> {
+  const observedAt = new Date().toISOString();
+  const save = (current: RealizeCommissionRecord) => context.store.updateRealizeCommission(updatedRealizeCommission(current, {}, {
+    provider_terminal_observed_at: current.provider_terminal_observed_at ?? observedAt,
+    ...(earlyFailure && current.commission.state === "GENERATING" ? {
+      failure_reason: "provider reported failure before the generation deadline; awaiting signed terminal confirmation",
+      provider_poll_not_before: new Date(Math.max(Date.now() + 5_000, Date.parse(current.provider_poll_not_before ?? "") || 0)).toISOString()
+    } : {})
+  }), current.updated_at);
+  try { return await save(input); }
+  catch (error) {
+    // A poll lease can race this observation. Merge only onto the same request,
+    // preserving any competing resolution or acknowledgement already recorded.
+    const latest = await context.store.getRealizeCommission(input.commission.commission_id);
+    if (!latest) throw error;
+    if (!awaitingProviderResult(latest, requestId) || latest.provider_terminal_observed_at || latest.fulfillment_result) return latest;
+    try { return await save(latest); }
+    catch {
+      return markRealizeManualReview(context, latest, "provider response could not be recorded reliably", "provider_observation_unconfirmed", undefined, latest.updated_at);
+    }
+  }
+}
+
 async function handleRealizeFulfillmentResult(context: AppContext, record: RealizeCommissionRecord, rawResult: unknown, source: "signed_webhook" | "provider_status" | "create_response", suppliedPayloadHash?: string): Promise<RealizeCommissionRecord> {
   const result = FulfillmentResultV1Schema.parse(rawResult);
   let current = await context.store.getRealizeCommission(record.commission.commission_id) ?? record;
@@ -1221,16 +1258,20 @@ async function handleRealizeFulfillmentResult(context: AppContext, record: Reali
       const evidence: RealizeFailureEvidence = {source: source === "signed_webhook" ? "populi_signed_webhook" : "populi_post_deadline_status", fulfillment_request_id: result.fulfillment_request_id, observed_at: new Date().toISOString(), payload_hash: payloadHash, ...(result.error_code ? {error_code: result.error_code} : {})};
       return confirmRealizeFulfillmentFailure(context, current, result.error_message ?? result.error_code ?? "Populi generation failed", evidence);
     }
-    const updated = updatedRealizeCommission(current, {}, {failure_reason: "provider reported failure before the generation deadline; awaiting signed terminal confirmation", provider_poll_not_before: new Date(Date.now() + 5_000).toISOString()});
-    try { return await context.store.updateRealizeCommission(updated, current.updated_at); }
-    catch { return await context.store.getRealizeCommission(current.commission.commission_id) ?? current; }
+    return recordProviderObservation(context, current, result.fulfillment_request_id, true);
   }
   if (result.status !== "completed") {
     const pastDeadline = Boolean(current.fulfillment_deadline_at && Date.parse(current.fulfillment_deadline_at) <= Date.now());
-    if (source === "provider_status" && pastDeadline) return markRealizeManualReview(context, current, "provider status remains nonterminal after the generation deadline", "provider_status_ambiguous_after_deadline", payloadHash);
-    const updated = updatedRealizeCommission(current, {fulfillment_state: result.status === "generating" ? "generating" : "queued"}, {fulfillment_result: result, failure_reason: ""});
+    if (source === "provider_status" && pastDeadline) return markRealizeManualReview(context, current, "provider status remains nonterminal after the generation deadline", "provider_status_ambiguous_after_deadline", payloadHash, current.updated_at);
+    const updated = updatedRealizeCommission(current, {fulfillment_state: result.status === "generating" ? "generating" : "queued"}, {fulfillment_result: {...result, outputs: []}, failure_reason: ""});
     try { return await context.store.updateRealizeCommission(updated, current.updated_at); }
     catch { return await context.store.getRealizeCommission(current.commission.commission_id) ?? current; }
+  }
+  // Even an unavailable or invalid artifact proves that the provider knows the
+  // request. A subsequent missing-job lookup must never trigger another POST.
+  if (!current.fulfillment_result && !current.provider_terminal_observed_at) {
+    current = await recordProviderObservation(context, current, result.fulfillment_request_id, false);
+    if (!awaitingProviderResult(current, result.fulfillment_request_id) || (!current.fulfillment_result && !current.provider_terminal_observed_at)) return current;
   }
   return finalizeRealizeFulfillment(context, current, result);
 }
@@ -1311,9 +1352,10 @@ async function startRealizeFulfillment(context: AppContext, input: RealizeCommis
   if (!(submissionDeadline > Date.now())) return holdExpiredSubmission();
   try {
     const result = await context.populiRealizeClient.requestFulfillment(configuration, request);
-    return handleRealizeFulfillmentResult(context, current, result, "create_response");
+    return await handleRealizeFulfillmentResult(context, current, result, "create_response");
   } catch (error) {
     const latest = await context.store.getRealizeCommission(current.commission.commission_id) ?? current;
+    if (latest.commission.state !== "GENERATING") return latest;
     const pending = updatedRealizeCommission(latest, {}, {failure_reason: errorMessage(error)});
     return context.store.updateRealizeCommission(pending, latest.updated_at);
   }
@@ -1341,7 +1383,7 @@ async function recoverMissingRealizeFulfillment(context: AppContext, input: Real
   if (!eligible(current)) return current;
   // A previously observed job disappearing is an integrity problem, not
   // permission to create a fresh provider job under a missing ledger entry.
-  if (current.fulfillment_result) return markRealizeManualReview(context, current, "provider no longer reports a previously acknowledged job", "provider_record_missing_after_acceptance");
+  if (current.fulfillment_result || current.provider_terminal_observed_at) return markRealizeManualReview(context, current, "provider no longer reports a previously acknowledged job", "provider_record_missing_after_acceptance", undefined, current.updated_at);
   const quote = current.commission.quote_id ? await context.store.getRealizeQuote(current.commission.quote_id) : undefined;
   const configuration = quote?.payout_configuration_version ? await context.store.getRealizePayoutConfiguration(current.commission.creator_id, quote.payout_configuration_version) : undefined;
   if (!quote || !configuration) return markRealizeManualReview(context, current, "pinned submission configuration is unavailable", "provider_submission_binding_unavailable");
@@ -1384,7 +1426,7 @@ async function recoverMissingRealizeFulfillment(context: AppContext, input: Real
     // quote and funding authorization to one job. Never rebuild its timestamps.
     if (submissionDeadline <= Date.now() || !current.fulfillment_deadline_at || Date.parse(current.fulfillment_deadline_at) <= Date.now()) return markRealizeManualReview(context, current, "provider submission window expired while recovery was being recorded", "provider_submission_window_expired");
     const result = await context.populiRealizeClient.requestFulfillment(configuration, request);
-    return handleRealizeFulfillmentResult(context, current, result, "create_response");
+    return await handleRealizeFulfillmentResult(context, current, result, "create_response");
   } catch (error) {
     const latest = await context.store.getRealizeCommission(current.commission.commission_id) ?? current;
     if (!eligible(latest) || latest.updated_at !== current.updated_at) return latest;
@@ -1437,16 +1479,18 @@ async function reconcileRealizeCommission(context: AppContext, record: RealizeCo
     if (!configuration) return markRealizeManualReview(context, current, "pinned provider configuration is unavailable", "pinned_provider_configuration_unavailable");
     try {
       const result = await context.populiRealizeClient.getFulfillment(configuration, fulfillmentRequestId);
-      return handleRealizeFulfillmentResult(context, current, result, "provider_status");
+      return await handleRealizeFulfillmentResult(context, current, result, "provider_status");
     } catch (error) {
       if (error instanceof RealizeProviderHttpError && error.status === 404 && error.code === "COMMISSION_NOT_FOUND") return recoverMissingRealizeFulfillment(context, current);
-      if (error instanceof RealizeProviderHttpError && [429, 503].includes(error.status)) {
-        const latest = await context.store.getRealizeCommission(current.commission.commission_id) ?? current;
-        if (latest.fulfillment_deadline_at && Date.parse(latest.fulfillment_deadline_at) <= Date.now()) return markRealizeManualReview(context, latest, "provider status could not be reconciled after the generation deadline", "provider_status_ambiguous_after_deadline");
-        return context.store.updateRealizeCommission(updatedRealizeCommission(latest, {}, {provider_poll_not_before: new Date(Date.now() + error.retryAfterMs).toISOString()}), latest.updated_at);
-      }
       const latest = await context.store.getRealizeCommission(current.commission.commission_id) ?? current;
-      if (latest.fulfillment_deadline_at && Date.parse(latest.fulfillment_deadline_at) <= Date.now()) return markRealizeManualReview(context, latest, `provider status could not be reconciled after the generation deadline: ${errorMessage(error)}`, "provider_status_ambiguous_after_deadline");
+      if (!awaitingProviderResult(latest, fulfillmentRequestId)) return latest;
+      if (error instanceof RealizeProviderHttpError && [429, 503].includes(error.status)) {
+        if (latest.commission.state === "GENERATING" && latest.fulfillment_deadline_at && Date.parse(latest.fulfillment_deadline_at) <= Date.now()) return markRealizeManualReview(context, latest, "provider status could not be reconciled after the generation deadline", "provider_status_ambiguous_after_deadline", undefined, latest.updated_at);
+        const retryAt = Math.max(Date.now() + error.retryAfterMs, Date.parse(latest.provider_poll_not_before ?? "") || 0);
+        return context.store.updateRealizeCommission(updatedRealizeCommission(latest, {}, {provider_poll_not_before: new Date(retryAt).toISOString()}), latest.updated_at);
+      }
+      if (latest.commission.state !== "GENERATING") return latest;
+      if (latest.fulfillment_deadline_at && Date.parse(latest.fulfillment_deadline_at) <= Date.now()) return markRealizeManualReview(context, latest, `provider status could not be reconciled after the generation deadline: ${errorMessage(error)}`, "provider_status_ambiguous_after_deadline", undefined, latest.updated_at);
       return context.store.updateRealizeCommission(updatedRealizeCommission(latest, {}, {failure_reason: errorMessage(error), provider_poll_not_before: new Date(Date.now() + 5_000).toISOString()}), latest.updated_at);
     }
   }
@@ -1627,6 +1671,11 @@ async function checkDirectMessageSendRateLimit(context: AppContext, principalId:
   });
 }
 
+function matchesDirectMessageMedia(attachment: DirectMessageAttachment, stored: {mediaType: string; bytes: Buffer}): boolean {
+  return stored.bytes.byteLength === attachment.byte_length && stored.mediaType === attachment.media_type
+    && createHash("sha256").update(stored.bytes).digest("hex") === attachment.asset_hash;
+}
+
 function directMessageConversationId(firstHumanId: string, secondHumanId: string): string {
   const participants = [firstHumanId, secondHumanId].sort();
   return `vox:dm:${createHash("sha256").update(participants.join("\0")).digest("hex")}`;
@@ -1683,6 +1732,11 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   let nextRateLimitCleanup = 0;
   app.addHook("onRequest", async (request, reply) => {
     reply.header("x-request-id", request.id);
+    // Signed API calls use custom headers, so a URL alone cannot identify the viewer.
+    const route = request.routeOptions.url;
+    if (route && /^\/v1\/(?:me|dm|follows|internal|realize\/commissions)(?:\/|$)/.test(route)) {
+      reply.header("cache-control", "private, no-store");
+    }
     const now = Date.now();
     if (now >= nextRateLimitCleanup) {
       for (const [address, window] of requestCounts) {
@@ -1701,6 +1755,11 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
 
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof HttpError || error instanceof CheckoutRpcError) return reply.code(error.statusCode).send({error: error.message, code: error.code});
+    if (error instanceof errorCodes.FST_ERR_CTP_BODY_TOO_LARGE || error instanceof errorCodes.FST_ERR_CTP_INVALID_MEDIA_TYPE ||
+        error instanceof errorCodes.FST_ERR_CTP_INVALID_CONTENT_LENGTH || error instanceof errorCodes.FST_ERR_CTP_EMPTY_JSON_BODY ||
+        error instanceof errorCodes.FST_ERR_CTP_INVALID_JSON_BODY) {
+      return reply.code(error.statusCode ?? 400).send({error: error.message, code: "invalid_request"});
+    }
     if ((error as {validation?: unknown}).validation) return reply.code(400).send({error: errorMessage(error), code: "invalid_request"});
     const dependency = dependencyHttpError(error);
     if (dependency) {
@@ -2027,7 +2086,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     const verifiedAttachments = await Promise.all(body.attachments.map(async (attachment) => {
       if (!await context.directMessageMediaStore.canAttach(attachment.asset_hash, senderId)) throw new HttpError(403, "dm_attachment_forbidden", "upload an attachment from this account before sharing it");
       const stored = await context.directMessageMediaStore.get(attachment.asset_hash);
-      if (!stored || stored.bytes.byteLength !== attachment.byte_length || stored.mediaType !== attachment.media_type || createHash("sha256").update(stored.bytes).digest("hex") !== attachment.asset_hash) {
+      if (!stored || !matchesDirectMessageMedia(attachment, stored)) {
         throw new HttpError(400, "dm_attachment_unavailable", "an attachment is missing or does not match its signed metadata");
       }
       return attachment;
@@ -2067,8 +2126,8 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
       const result = await context.store.createDirectMessage(conversation, message);
       return reply.code(result.created ? 201 : 200).send(result.message);
     } catch (error) {
-      if (error instanceof HttpError) throw error;
-      throw new HttpError(409, "dm_message_conflict", errorMessage(error));
+      if (error instanceof DirectMessageConflict) throw new HttpError(409, "dm_message_conflict", error.message);
+      throw error;
     }
   });
 
@@ -2101,25 +2160,25 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     const principalId = await authorizeDirectMessagePrincipal(context, request.headers as Record<string, unknown>, "GET", path);
     const conversation = await context.store.getDirectMessageConversation(query.data.conversation_id);
     if (!conversation || !conversation.participants.includes(principalId)) throw new HttpError(404, "dm_media_not_found", "media not found");
-    let sharedInConversation = false;
+    let attachment: DirectMessageAttachment | undefined;
     if (query.data.message_id) {
       const message = await context.store.getDirectMessage(conversation.conversation_id, query.data.message_id);
-      sharedInConversation = message?.attachments.some((attachment) => attachment.asset_hash === hash) ?? false;
+      attachment = message?.attachments.find((item) => item.asset_hash === hash);
     } else {
       // Retain older clients' URLs without limiting reads to the latest 1,000
       // messages. Current clients provide message_id for a single record read.
       let before: {created_at: string; message_id: string} | undefined;
-      while (!sharedInConversation) {
+      while (!attachment) {
         const page = await context.store.listDirectMessages(conversation.conversation_id, 1000, before);
-        sharedInConversation = page.some((message) => message.attachments.some((attachment) => attachment.asset_hash === hash));
-        if (page.length < 1000 || sharedInConversation) break;
+        attachment = page.flatMap((message) => message.attachments).find((item) => item.asset_hash === hash);
+        if (page.length < 1000 || attachment) break;
         before = page[0];
       }
     }
-    if (!sharedInConversation) throw new HttpError(404, "dm_media_not_found", "media not found");
+    if (!attachment) throw new HttpError(404, "dm_media_not_found", "media not found");
     const media = await context.directMessageMediaStore.get(hash);
-    if (!media) throw new HttpError(404, "dm_media_not_found", "media not found");
-    return reply.type(media.mediaType).header("cache-control", "private, no-store").header("x-content-type-options", "nosniff").send(media.bytes);
+    if (!media || !matchesDirectMessageMedia(attachment, media)) throw new HttpError(404, "dm_media_not_found", "media not found");
+    return reply.type(media.mediaType).header("x-content-type-options", "nosniff").send(media.bytes);
   });
 
   app.get("/v1/profiles/:type/:id/follow-stats", async (request, reply) => {
@@ -3041,7 +3100,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     const records = await context.store.listRealizeCommissionsForHuman(humanId, limit);
     return reply.send({items: records.map((record) => ({
       commission: record.commission,
-      ...(record.fulfillment_result ? {fulfillment_result: record.fulfillment_result} : {}),
+      ...customerFulfillment(record),
       ...(record.nft_media_ids ? {nft_media_ids: record.nft_media_ids} : {}),
       settlement_status: record.settlement_status
     }))});
@@ -3076,7 +3135,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     }
     const quote = current.commission.quote_id ? await context.store.getRealizeQuote(current.commission.quote_id) : undefined;
     const funding = await realizeFundingResponse(context, current);
-    return reply.send({commission: current.commission, ...(quote ? {quote} : {}), ...(current.payment_intent ? {payment_intent: current.payment_intent} : {}), ...(funding ? {funding} : {}), ...(current.fulfillment_result ? {fulfillment_result: current.fulfillment_result} : {}), settlement_status: current.settlement_status, ...(current.settlement_response ? {settlement_response: current.settlement_response} : {}), ...(current.held_payout_ids ? {held_payout_ids: current.held_payout_ids} : {}), ...(current.provenance_record_id ? {provenance_record_id: current.provenance_record_id} : {}), ...(current.nft_media_ids ? {nft_media_ids: current.nft_media_ids} : {}), ...(current.resolution_outcome ? {resolution_outcome: current.resolution_outcome} : {}), ...(current.resolution_reason ? {resolution_reason: current.resolution_reason} : {}), ...(current.failure_evidence ? {failure_evidence: current.failure_evidence} : {}), ...(current.resolution_events?.length ? {resolution_events: current.resolution_events} : {}), ...(current.refund_response ? {refund_response: current.refund_response} : {}), ...(current.failure_reason ? {failure_reason: current.failure_reason} : {})});
+    return reply.send({commission: current.commission, ...(quote ? {quote} : {}), ...(current.payment_intent ? {payment_intent: current.payment_intent} : {}), ...(funding ? {funding} : {}), ...customerFulfillment(current), settlement_status: current.settlement_status, ...(current.settlement_response ? {settlement_response: current.settlement_response} : {}), ...(current.held_payout_ids ? {held_payout_ids: current.held_payout_ids} : {}), ...(current.provenance_record_id ? {provenance_record_id: current.provenance_record_id} : {}), ...(current.nft_media_ids ? {nft_media_ids: current.nft_media_ids} : {}), ...(current.resolution_outcome ? {resolution_outcome: current.resolution_outcome} : {}), ...(current.resolution_reason ? {resolution_reason: current.resolution_reason} : {}), ...(current.failure_evidence ? {failure_evidence: current.failure_evidence} : {}), ...(current.resolution_events?.length ? {resolution_events: current.resolution_events} : {}), ...(current.refund_response ? {refund_response: current.refund_response} : {}), ...(current.failure_reason ? {failure_reason: current.failure_reason} : {})});
   });
 
   app.get("/v1/nft/media/:mediaId", async (request, reply) => {
@@ -3181,7 +3240,13 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     }
     const current = await context.store.getRealizeCommission(result.commission_id);
     if (!current) throw new HttpError(404, "commission_not_found", "callback commission not found");
-    await handleRealizeFulfillmentResult(context, current, result, "signed_webhook", payloadHash);
+    const saved = await handleRealizeFulfillmentResult(context, current, result, "signed_webhook", payloadHash);
+    // A concurrent poll or failed write may leave the order unresolved. Keep
+    // this delivery retryable until a terminal result wins durably.
+    if ((result.status === "completed" || result.status === "failed") &&
+        !["COMPLETED", "SETTLED", "REFUND_PENDING", "REFUNDED"].includes(saved.commission.state) && !saved.failure_evidence) {
+      throw new HttpError(503, "webhook_retry_required", "terminal fulfillment outcome has not been recorded; retry this delivery");
+    }
     await context.store.markRealizeWebhookDeliveryProcessed(deliveryId, payloadHash);
     return reply.send({accepted: true});
   });

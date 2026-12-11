@@ -1,4 +1,4 @@
-import React, {useCallback, useEffect, useMemo, useRef, useState} from "react";
+import React, {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from "react";
 import {videoBriefPrompt, base64UrlToBytes, canonicalBytes, computeFirstPartyRealizeRightsPolicyHash, computeRevenueRightsAgreementHash, concatBytes, REALIZE_COMMISSIONER_ROLE_PARTY_ID, ProvenanceRecordV1Schema, RealizeQuoteV1Schema, verifyBytes, verifyRealizeQuoteSignature, utf8} from "@vox/protocol";
 import {useConnectedWallet, useWalletStatus, useWallets} from "@solana/kit-plugin-wallet/react";
 import {ApiError, api, type AgentRecord, type PostRecord, type RealizeCapabilities, type RealizeCommissionStatus, type RealizeFunding, type RealizeProvenance, type RealizeQuote, type RealizeRightsAgreement} from "./api.js";
@@ -381,12 +381,21 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
     return () => { active = false; };
   }, [creatorId, capabilityAttempt, testVideoMode]);
 
-  const refreshStatus = useCallback(async (id: string, signer: RealizeIdentity) => {
+  // A poll can outlive its quote, or arrive after a foreground acceptance or
+  // payment. Changing the order or starting an action invalidates that poll.
+  // A status change from the poll itself must still finish loading provenance.
+  const pollGeneration = useRef(0);
+  useLayoutEffect(() => () => { pollGeneration.current++; }, [identity, commissionId, busy, restoringCommission]);
+
+  const refreshStatus = useCallback(async (id: string, signer: RealizeIdentity, generation?: number) => {
+    const stale = () => generation !== undefined && generation !== pollGeneration.current;
     const financialAtRequest = financialRecord.current?.commissionId === id ? financialRecord.current : undefined;
     const updated = await getCommission(signer, id);
+    if (stale()) return updated;
     setCommissionStatus(updated);
     if (updated.quote) {
       const trusted = health ?? await api.health();
+      if (stale()) return updated;
       if (!health) setHealth(trusted);
       if (!verifyQuote(updated.quote, trusted)) throw new Error("VOX.gold returned a quote with an invalid signature or issuer.");
       setQuote(updated.quote);
@@ -394,6 +403,7 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
       const savedContext = JSON.stringify([updated.quote.creator_id, generationDescription(parameters).trim(), String(parameters.style ?? "cinematic"), Number(parameters.duration_seconds ?? 12), String(parameters.resolution ?? ""), updated.quote.capability_id === REALIZE_TEST_VIDEO_CAPABILITY_ID]);
       setQuoteContext(savedContext);
       const terms = await api.realizeRights(updated.quote.rights_agreement_reference, updated.quote.rights_agreement_version);
+      if (stale()) return updated;
       if (terms.terms_hash !== updated.quote.rights_agreement_hash || !validateRightsPolicy(terms, updated.quote.rights_policy_mode ?? "signed_agreement", updated.quote.creator_id)) throw new Error("The accepted quote no longer matches its active rights policy.");
       setRights(terms);
     }
@@ -401,6 +411,7 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
     if (updated.provenance_record_id && updated.quote) {
       const record = await api.realizeProvenance(updated.provenance_record_id);
       const trusted = health ?? await api.health();
+      if (stale()) return updated;
       if (verifyProvenance(record, updated.quote, trusted)) setProvenance(record);
       else throw new Error("The provenance signature could not be verified against this VOX.gold issuer.");
     }
@@ -409,6 +420,7 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
       const {transactionSignature: _signature, paymentAttempt: _attempt, ...checkout} = financialAtRequest.checkout;
       try {
         const resolved = await writeFinancialCheckpoint({...financialAtRequest, outcome: "captured", updatedAt: Date.now(), checkout}, {expectedAttemptId: financialAtRequest.attemptId});
+        if (stale()) return updated;
         if (financialRecord.current?.attemptId === financialAtRequest.attemptId) {
           financialRecord.current = resolved;
           saveCheckout(checkout);
@@ -418,7 +430,7 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
         }
       } catch { /* A newer attempt or unavailable durable storage must not be erased. */ }
     }
-    setTrackingError("");
+    if (!stale()) setTrackingError("");
     return updated;
   }, [health]);
 
@@ -514,14 +526,23 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
     setResolution((current) => options.resolutions.includes(current) ? current : options.resolutions[0] ?? "");
   }, [savedCheckout, creatorId, options, commissionStatus, restoringCommission, pendingSignature, pendingPaymentAttempt, pendingRefundSignature, quoteExpired]);
 
+  const shouldPoll = !!commissionStatus && !["SETTLED", "REFUNDED", "EXPIRED"].includes(commissionStatus.commission.state)
+    && !(commissionStatus.commission.state === "COMPLETED" && commissionStatus.settlement_status === "allocated");
   useEffect(() => {
-    if (!identity || !commissionId || !commissionStatus || ["SETTLED", "REFUNDED", "EXPIRED"].includes(commissionStatus.commission.state) || (commissionStatus.commission.state === "COMPLETED" && commissionStatus.settlement_status === "allocated")) return;
-    let active = true;
+    if (busy || restoringCommission || !identity || !commissionId || !shouldPoll) return;
+    // Reaching a terminal status stops the timer, but the last request can
+    // still fail while checking rights or provenance for the current order.
+    let inFlight = false;
+    const generation = pollGeneration.current;
     const timer = window.setInterval(() => {
-      void refreshStatus(commissionId, identity).catch((reason: unknown) => { if (active) setTrackingError(checkoutError(reason)); });
+      if (inFlight || generation !== pollGeneration.current) return;
+      inFlight = true;
+      void refreshStatus(commissionId, identity, generation)
+        .catch((reason: unknown) => { if (generation === pollGeneration.current) setTrackingError(checkoutError(reason)); })
+        .finally(() => { inFlight = false; });
     }, 3_000);
-    return () => { active = false; window.clearInterval(timer); };
-  }, [identity, commissionId, commissionStatus?.commission.state, commissionStatus?.settlement_status, refreshStatus]);
+    return () => window.clearInterval(timer);
+  }, [identity, commissionId, shouldPoll, refreshStatus, busy, restoringCommission]);
 
   function invalidateQuote(): void {
     if (paymentPending) return;
@@ -826,17 +847,21 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
   }
 
   async function checkPayment(): Promise<void> {
+    if (busy || restoringCommission) return;
+    setBusy(true);
+    setError("");
+    try { await checkSavedPayment(); }
+    catch (reason) { setError(checkoutError(reason)); }
+    finally { setBusy(false); }
+  }
+
+  async function checkSavedPayment(): Promise<void> {
     if (pendingPaymentAttempt?.kind === "signed" && funding?.mode === "direct" && quoteValid) {
-      setBusy(true);
-      setError("");
-      try {
-        const checked = await recoverUsdcPayment(pendingPaymentAttempt, directFundingAuthorization(commissionStatus!.commission, quote!, funding), {...rpcOptions, quoteExpiresAt: quote!.expires_at});
-        if (checked.confirmation === "failed") {
-          await resolveFinancial("failed", financialAttemptId, checked.signature);
-          setError("The Solana transaction failed. No commission was funded; request a fresh quote before retrying.");
-        } else await submitFunding(checked.signature);
-      } catch (reason) { setError(checkoutError(reason)); }
-      finally { setBusy(false); }
+      const checked = await recoverUsdcPayment(pendingPaymentAttempt, directFundingAuthorization(commissionStatus!.commission, quote!, funding), {...rpcOptions, quoteExpiresAt: quote!.expires_at});
+      if (checked.confirmation === "failed") {
+        await resolveFinancial("failed", financialAttemptId, checked.signature);
+        setError("The Solana transaction failed. No commission was funded; request a fresh quote before retrying.");
+      } else await submitFunding(checked.signature);
       return;
     }
     if (pendingRefundSignature && funding?.mode === "escrow") {
@@ -870,10 +895,7 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
       }
     }
     else if (pendingSignature) await submitFunding(pendingSignature);
-    else if (commissionId && identity) {
-      try { await refreshStatus(commissionId, identity); }
-      catch (reason) { setError(checkoutError(reason)); }
-    }
+    else if (commissionId && identity) await refreshStatus(commissionId, identity);
   }
 
   async function verifyWalletReceipt(): Promise<void> {

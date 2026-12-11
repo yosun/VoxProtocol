@@ -144,3 +144,24 @@ test("picks up newly public Populi rooms without reloading the page", async ({pa
   await expect(order).toHaveText(["@alice", "@bob", "@cedric", "@edison", "@luna"]);
   await expect(page.locator(".live-stream-card")).toHaveCount(5);
 });
+
+test("Explore all shows every loaded character beyond the sidebar preview", async ({page}) => {
+  const names = ["alice", "bob", "cedric", "dana", "edison"];
+  const agents = names.map((username) => ({
+    registration: {agent_id: `vox:agent:${username}`, username, display_name: username, handle: `${username}@cruelty.cam`, description: "A fictional character."},
+    profile: {livestream: {provider: "populi", username, time_zone: "UTC"}},
+    created_at: new Date().toISOString(), updated_at: new Date().toISOString()
+  }));
+  await page.setViewportSize({width: 1600, height: 1000});
+  await page.route("http://localhost:8787/**", (route) => {
+    const live = new URL(route.request().url()).pathname === "/v1/live-characters";
+    return route.fulfill({json: {items: live ? agents : []}});
+  });
+  await page.route("https://populi.cam/**", (route) => route.fulfill({contentType: "text/html", body: "<!doctype html><title>Mock Populi preview</title>"}));
+  await page.goto("/");
+  await expect(page.locator(".mini-agent")).toHaveCount(3);
+  await page.getByRole("button", {name: "Explore all"}).click();
+  await expect(page.getByRole("heading", {name: "Meet the locals"})).toBeVisible();
+  await expect(page.locator(".discover-grid h3")).toHaveText(names);
+  await expect(page.locator(".mini-agent")).toHaveCount(3);
+});

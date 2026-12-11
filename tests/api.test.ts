@@ -54,6 +54,20 @@ describe("publishing vertical slice", () => {
     expect(duplicateReaction.body.count).toBe(1);
   });
 
+  it("preserves client error status for malformed, oversized, and unsupported request bodies", async () => {
+    app = await buildApp({store: new MemoryStore()});
+    for (const [type, payload, status] of [
+      ["application/json", "{", 400],
+      ["application/json", "", 400],
+      ["application/json", JSON.stringify({text: "x".repeat(256 * 1024)}), 413],
+      ["application/xml", "<xml/>", 415]
+    ] as const) {
+      const response = await app.inject({method: "POST", url: "/v1/posts", headers: {"content-type": type}, payload});
+      expect(response.statusCode).toBe(status);
+      expect(response.json().code).toBe("invalid_request");
+    }
+  });
+
   it("rejects tampered signatures, malformed schema, and revoked keys", async () => {
     app = await buildApp({store: new MemoryStore(), instanceSecretKey: generateKeyPair(new Uint8Array(32).fill(11)).secretKey});
     const now = new Date().toISOString();
@@ -154,18 +168,24 @@ describe("publishing vertical slice", () => {
     const submitting = await jsonRequest(`/v1/internal/anchor/claims/${claimResponse.body.claim.claim_id}`, {method: "POST", body: {owner_id: "worker-a", state: "submitting", lease_seconds: 60}});
     expect(submitting.statusCode, submitting.body.error).toBe(200);
     expect(submitting.body.claim.attempts).toBe(1);
+    const duplicateSubmit = await jsonRequest(`/v1/internal/anchor/claims/${claimResponse.body.claim.claim_id}`, {method: "POST", body: {owner_id: "worker-a", state: "submitting", lease_seconds: 60}});
+    expect(duplicateSubmit.statusCode).toBe(409);
+    const overlappingRun = await jsonRequest("/v1/internal/anchor/claims", {method: "POST", body: {owner_id: "worker-a", authority_id: "vox:anchor:vox.blog", epoch: "2026-10-09Z", tier: "free", kind: "BATCH", limit: 10, lease_seconds: 60}});
+    expect(overlappingRun.body.claimed).toBe(false);
     const uncertain = await jsonRequest(`/v1/internal/anchor/claims/${claimResponse.body.claim.claim_id}`, {method: "POST", body: {owner_id: "worker-a", state: "uncertain", transaction_signature: "unknown-signature", error: "confirmation timed out"}});
     expect(uncertain.statusCode, uncertain.body.error).toBe(200);
     expect(uncertain.body.claim.state).toBe("uncertain");
     expect((await jsonRequest("/v1/internal/anchor/uncertain")).body.claims).toHaveLength(1);
 
     const receipt = {protocol: "vox/1", commitment_type: "BATCH", authority_id: claimResponse.body.claim.authority_id, reference: "a".repeat(64), root_or_post_hash: built.manifest.root, manifest_hash: built.manifest.manifest_hash, payload_base64url: "A", transaction_signature: "unknown-signature", finalized: false};
+    const differentSignature = await jsonRequest(`/v1/internal/anchor/claims/${claimResponse.body.claim.claim_id}`, {method: "POST", body: {owner_id: "reconciler", receipt: {...receipt, transaction_signature: "different-signature"}}});
+    expect(differentSignature.statusCode).toBe(409);
     const submitted = await jsonRequest(`/v1/internal/anchor/claims/${claimResponse.body.claim.claim_id}`, {method: "POST", body: {owner_id: "reconciler", receipt}});
     expect(submitted.statusCode, submitted.body.error).toBe(200);
     expect(submitted.body.claim.owner_id).toBe("reconciler");
     expect(submitted.body.claim.state).toBe("submitted");
     expect((await jsonRequest("/v1/internal/anchor/uncertain")).body.claims[0].claim.state).toBe("submitted");
-    const finalized = await jsonRequest(`/v1/internal/anchor/claims/${claimResponse.body.claim.claim_id}`, {method: "POST", body: {owner_id: "reconciler", receipt: {...receipt, finalized: true}}});
+    const finalized = await jsonRequest(`/v1/internal/anchor/claims/${claimResponse.body.claim.claim_id}`, {method: "POST", body: {owner_id: "next-revision", receipt: {...receipt, finalized: true}}});
     expect(finalized.statusCode, finalized.body.error).toBe(200);
     expect(finalized.body.claim.state).toBe("finalized");
     expect(finalized.body.posts[0].anchoring.status).toBe("finalized");

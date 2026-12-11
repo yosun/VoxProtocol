@@ -446,6 +446,8 @@ export interface RealizeCommissionRecord {
   fulfillment_request?: ProviderFulfillmentRequestV1;
   /** Exact-body retries after a typed missing-job lookup; never a new billable attempt. */
   fulfillment_submission_recovery_attempts?: number;
+  /** Terminal status observed before artifact verification or failure confirmation. */
+  provider_terminal_observed_at?: string;
   fulfillment_result?: FulfillmentResultV1;
   /** CAS-protected claim prevents a failure/refund transition racing artifact finalization. */
   fulfillment_completion_claimed?: boolean;

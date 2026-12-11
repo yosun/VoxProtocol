@@ -37,7 +37,7 @@ if (base === "--release-profile") {
       changed_files: "0"
     }
   };
-  if (explicitFiles.length > 0 || !profiles[head]) {
+  if (explicitFiles.length > 0 || !Object.hasOwn(profiles, head)) {
     console.error("Unknown production release profile.");
     process.exit(2);
   }
@@ -56,8 +56,9 @@ const zeroSha = /^0+$/;
 const files = base === "--paths"
   ? [head, ...explicitFiles].filter(Boolean)
   : zeroSha.test(base)
-  ? execFileSync("git", ["ls-files"], {encoding: "utf8"}).split(/\r?\n/)
-  : execFileSync("git", ["diff", "--name-only", "--diff-filter=ACDMRTUXB", base, head], {encoding: "utf8"}).split(/\r?\n/);
+  ? execFileSync("git", ["ls-files", "-z"], {encoding: "utf8"}).split("\0")
+  // Include both sides of moves, including files moved out of a runtime directory.
+  : execFileSync("git", ["diff", "--name-only", "--no-renames", "-z", base, head, "--"], {encoding: "utf8"}).split("\0");
 const changed = [...new Set(files.map((file) => file.trim().replaceAll("\\", "/")).filter(Boolean))].sort();
 
 const fullRealizeRelease = changed.includes("deployments/realize-paid-order-recovery-release.json");

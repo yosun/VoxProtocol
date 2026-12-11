@@ -1623,3 +1623,55 @@ test("mints a chosen completed output on Monad and keeps refreshing after settle
   expect(signedMessage).toContain("Created: 2026-10-12T01:00:00.000Z");
   expect(signedMessage).toContain("Mint: mint:e2e:1");
 });
+
+test("a delayed status poll cannot replace a new quote for the same source", async ({page}) => {
+  const state = await installMocks(page);
+  await page.clock.install();
+  await page.goto("/");
+  await page.getByRole("button", {name: "Realize by post"}).click();
+  const dialog = page.getByRole("dialog", {name: "Realize commission checkout"});
+  await dialog.getByRole("button", {name: "Get my price"}).click();
+  await expect(dialog.getByText("✓ Price verified", {exact: true})).toBeVisible();
+
+  const statusUrl = `http://localhost:8787/v1/realize/commissions/${encodeURIComponent(COMMISSION_ID)}`;
+  const previous = {commission: state.commission, quote: state.quote, settlement_status: "not_started"};
+  let delayed: Route | undefined;
+  await page.route(statusUrl, (route) => { delayed = route; });
+  await page.clock.fastForward(3_100);
+  await expect.poll(() => !!delayed).toBe(true);
+
+  const updated = "A cello player on a foggy pier.";
+  await dialog.getByLabel("Your idea").fill(updated);
+  await dialog.getByRole("button", {name: "Get my price"}).click();
+  const summary = dialog.locator(".quote-creation-summary p");
+  await expect(summary).toHaveText(updated);
+  const finished = page.waitForEvent("requestfinished", (req) => req.url() === statusUrl);
+  await json(delayed!, previous);
+  await finished;
+  await page.clock.runFor(100);
+  await expect(summary).toHaveText(updated);
+  await expect(dialog.getByText(/The creator or video details changed/)).toHaveCount(0);
+  expect(state.fundCalls).toHaveLength(0);
+});
+
+test("reports a late provenance failure even after the last poll delivers a settled order", async ({page}) => {
+  const state = await installMocks(page);
+  await page.clock.install();
+  await page.goto("/");
+  await page.getByRole("button", {name: "Realize by post"}).click();
+  const dialog = page.getByRole("dialog", {name: "Realize commission checkout"});
+  await dialog.getByRole("button", {name: "Get my price"}).click();
+  await expect(dialog.getByText("✓ Price verified", {exact: true})).toBeVisible();
+
+  let provenance: Route | undefined;
+  await page.route("**/v1/realize/provenance/*", (route) => { provenance = route; });
+  // The order finished in another tab. Its last status read still has to verify the record.
+  state.funded = true;
+  state.commission = {...state.commission, state: "SETTLED", payment_state: "settled", fulfillment_state: "completed", accepted_quote_hash: state.quote!.canonical_quote_hash};
+  await page.clock.fastForward(3_100);
+  await expect(dialog.getByRole("heading", {name: "Your creation is ready and settled"})).toBeVisible();
+  await expect.poll(() => !!provenance).toBe(true);
+  await json(provenance!, {code: "temporarily_unavailable", error: "Provenance is unavailable"}, 503);
+  await expect(dialog.getByRole("status").filter({hasText: "Provenance is unavailable"})).toBeVisible();
+  await expect(dialog.getByText("Signed provenance verified")).toHaveCount(0);
+});

@@ -10,7 +10,8 @@ import type {ProvenanceRecordV1, RealizeQuoteV1} from "@vox/protocol";
 import type {DistributionRewardV1, ReferralAttributionV1, RightsAuditEventV1, RightsRevenueAllocationV1, RightsRevenueEventV1} from "@vox/protocol";
 import type {RealizeCreatorPayoutConfigurationV1} from "./realize-engine.js";
 import {projectCharacterAccountTransaction, summarizeCharacterAccount, type CharacterAccountTransaction} from "./character-account.js";
-import {UsernameConflict} from "./errors.js";
+import {DirectMessageConflict, UsernameConflict} from "./errors.js";
+import {compareDirectMessages} from "./direct-message-pagination.js";
 import {canonicalUsername, isReservedUsername} from "./usernames.js";
 import {reserveRightsVersion, mergeRightsAcceptances} from "./rights-versions.js";
 import {assertImmutableRealizePaymentEvidence} from "./realize-integrity.js";
@@ -82,11 +83,29 @@ function statusForClaim(state: AnchorClaimState): AnchorObligation["status"] {
   }
 }
 
+export function checkAnchorUpdate(claim: AnchorClaimRecord, ownerId: string, patch: AnchorClaimPatch, now: Date): AnchorClaimState {
+  const signature = claim.transaction_signature;
+  const reconciling = claim.state === "uncertain" ||
+    (claim.state === "submitted" && !!signature && patch.receipt?.transaction_signature === signature);
+  if (claim.owner_id !== ownerId && !reconciling) throw new Error("Anchor claim is owned by another worker");
+  if (!reconciling && claim.lease_expires_at && Date.parse(claim.lease_expires_at) <= now.getTime()) throw new Error("Anchor claim lease has expired");
+  if (patch.manifest && patch.manifest.batch_id !== claim.batch_id) throw new Error("Anchor manifest does not match claim");
+  if (signature && (claim.state === "uncertain" || claim.state === "submitted" || claim.state === "finalized") &&
+      [patch.transaction_signature, patch.receipt?.transaction_signature].some((value) => value !== undefined && value !== signature)) {
+    throw new Error("Anchor signature conflicts with the pending transaction");
+  }
+  const requested = patch.receipt ? (patch.receipt.finalized ? "finalized" : "submitted") : patch.state ?? (patch.manifest ? "manifested" : claim.state);
+  if (!nextClaimState(claim.state, requested)) throw new Error(`Invalid anchor claim transition: ${claim.state} to ${requested}`);
+  return requested;
+}
+
 export function nextClaimState(current: AnchorClaimState, requested: AnchorClaimState): boolean {
   const allowed: Record<AnchorClaimState, AnchorClaimState[]> = {
     claimed: ["claimed", "manifested", "retryable_failure"],
     manifested: ["manifested", "submitting", "retryable_failure"],
-    submitting: ["submitting", "uncertain", "submitted", "finalized", "retryable_failure"],
+    // Entering submitting grants permission to send exactly once, even when
+    // concurrent tasks share the same Cloud Run revision as their owner ID.
+    submitting: ["uncertain", "submitted", "finalized", "retryable_failure"],
     uncertain: ["uncertain", "submitted", "finalized", "retryable_failure"],
     submitted: ["submitted", "finalized", "uncertain", "retryable_failure"],
     finalized: ["finalized"],
@@ -278,8 +297,8 @@ export class MemoryStore implements VoxStore {
     if (!this.directMessageConversations.has(conversationId)) return [];
     return [...this.directMessages.values()]
       .filter((message) => message.conversation_id === conversationId)
-      .filter((message) => !before || message.created_at < before.created_at || message.created_at === before.created_at && message.message_id < before.message_id)
-      .sort((left, right) => left.created_at.localeCompare(right.created_at) || left.message_id.localeCompare(right.message_id))
+      .filter((message) => !before || compareDirectMessages(message, before) < 0)
+      .sort(compareDirectMessages)
       .slice(-limit)
       .map(clone);
   }
@@ -288,16 +307,16 @@ export class MemoryStore implements VoxStore {
     return this.mutex.runExclusive(async () => {
       const existing = this.directMessages.get(message.message_id);
       if (existing) {
-        if (!equalCanonical({...existing, signature: "", created_at: "", signed_at: ""}, {...message, signature: "", created_at: "", signed_at: ""})) throw new Error("direct message id conflicts with existing content");
+        if (!equalCanonical({...existing, signature: "", created_at: "", signed_at: ""}, {...message, signature: "", created_at: "", signed_at: ""})) throw new DirectMessageConflict("direct message id conflicts with existing content");
         return {message: clone(existing), created: false};
       }
       for (const candidate of this.directMessages.values()) {
-        if (candidate.sender_id === message.sender_id && candidate.client_message_id === message.client_message_id) throw new Error("client_message_id has already been used for a different message");
+        if (candidate.sender_id === message.sender_id && candidate.client_message_id === message.client_message_id) throw new DirectMessageConflict("client_message_id has already been used for a different message");
       }
       const current = this.directMessageConversations.get(conversation.conversation_id);
-      if (current && (current.participants[0] !== conversation.participants[0] || current.participants[1] !== conversation.participants[1])) throw new Error("direct message conversation participants conflict");
+      if (current && (current.participants[0] !== conversation.participants[0] || current.participants[1] !== conversation.participants[1])) throw new DirectMessageConflict("direct message conversation participants conflict");
       this.directMessages.set(message.message_id, clone(message));
-      this.directMessageConversations.set(conversation.conversation_id, clone(!current || conversation.updated_at >= current.updated_at ? conversation : current));
+      this.directMessageConversations.set(conversation.conversation_id, clone(!current || compareDirectMessages(conversation.last_message, current.last_message) > 0 ? conversation : current));
       await this.afterMutation();
       return {message: clone(message), created: true};
     });
@@ -523,7 +542,7 @@ export class MemoryStore implements VoxStore {
         .sort((left, right) => right.updated_at.localeCompare(left.updated_at));
 
       for (const claim of [...this.anchorClaims.values()].sort((left, right) => right.updated_at.localeCompare(left.updated_at))) {
-        if (claim.kind !== input.kind || claimTerminal(claim.state) || !claim.post_ids.some((postId) => this.posts.has(postId))) continue;
+        if (claim.kind !== input.kind || claimTerminal(claim.state) || claim.state === "submitting" || claim.state === "uncertain" || !claim.post_ids.some((postId) => this.posts.has(postId))) continue;
         if (leaseActive(claim, nowMs) && claim.owner_id === input.owner_id) {
           claim.lease_expires_at = leaseExpiresAt;
           claim.updated_at = nowIso;
@@ -554,7 +573,8 @@ export class MemoryStore implements VoxStore {
       const selected: StoredPost[] = [];
       for (const post of candidates) {
         const claims = relatedClaims(post.post_id);
-        if (claims.some((claim) => leaseActive(claim, nowMs) || claim.state === "submitting" || claim.state === "uncertain" || claimTerminal(claim.state))) continue;
+        // Existing claims are recovered above. Do not bypass their retry delay.
+        if (claims.length) continue;
         if (post.anchoring.kind === input.kind && post.anchoring.status === "finalized") continue;
         selected.push(post);
         if (selected.length >= Math.min(Math.max(input.limit, 1), input.kind === "POST" ? 1 : 200)) break;
@@ -595,13 +615,7 @@ export class MemoryStore implements VoxStore {
       if (!claim) throw new Error("Anchor claim not found");
       const now = new Date();
       const nowIso = now.toISOString();
-      const reconciledByDifferentOwner = claim.state === "uncertain" && claim.owner_id !== ownerId;
-      if (reconciledByDifferentOwner) claim.owner_id = ownerId;
-      if (claim.owner_id !== ownerId && claim.state !== "uncertain") throw new Error("Anchor claim is owned by another worker");
-      if (claim.owner_id === ownerId && claim.state !== "uncertain" && claim.lease_expires_at && Date.parse(claim.lease_expires_at) <= now.getTime()) throw new Error("Anchor claim lease has expired");
-      if (patch.manifest && patch.manifest.batch_id !== claim.batch_id) throw new Error("Anchor manifest does not match claim");
-      const requestedState = patch.receipt ? (patch.receipt.finalized ? "finalized" : "submitted") : patch.state ?? claim.state;
-      if (!nextClaimState(claim.state, requestedState)) throw new Error(`Invalid anchor claim transition: ${claim.state} to ${requestedState}`);
+      const requestedState = checkAnchorUpdate(claim, ownerId, patch, now);
       if (patch.receipt && !this.batches.has(claim.batch_id) && !patch.manifest) throw new Error("Anchor receipt requires an immutable manifest");
       if (patch.manifest) this.saveBatchUnlocked({manifest: patch.manifest, claim_id: claim.claim_id, kind: claim.kind, state: "manifested", ...(patch.manifest_uri ? {manifest_uri: patch.manifest_uri} : {})});
       const batch = this.batches.get(claim.batch_id);
@@ -609,6 +623,7 @@ export class MemoryStore implements VoxStore {
         if (!batch) throw new Error("Anchor receipt requires an immutable manifest");
         this.saveBatchUnlocked({manifest: batch.manifest, claim_id: claim.claim_id, kind: claim.kind, state: requestedState, ...(batch.manifest_uri ? {manifest_uri: batch.manifest_uri} : {}), receipt: patch.receipt});
       }
+      claim.owner_id = ownerId;
       claim.state = requestedState;
       if (requestedState === "submitting") claim.attempts += 1;
       claim.updated_at = nowIso;

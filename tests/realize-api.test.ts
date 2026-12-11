@@ -55,7 +55,7 @@ async function setup() {
   });
   const record = {commission: {protocol_version: "realize/1", commission_id: quote.commission_id, commissioner_id: human.registration.human_id, creator_id: creator.registration.agent_id, capability_id: "video:short-form", requested_generation_parameters: quote.requested_generation_parameters, rights_agreement_reference: quote.rights_agreement_reference, state: "GENERATING", payment_state: "captured", fulfillment_state: "queued", quote_id: quote.quote_id, accepted_quote_hash: quote.canonical_quote_hash, fulfillment_request_id: "fulfillment:staging", created_at: now, updated_at: now}, fulfillment_request: fulfillmentRequest, fulfillment_deadline_at: new Date(Date.now() + 600_000).toISOString(), settlement_status: "not_started", created_at: now, updated_at: now} as RealizeCommissionRecord;
   await store.createRealizeCommission(record, "test-key");
-  const getFulfillment = vi.fn(async () => ({protocol_version: "realize/1" as const, fulfillment_request_id: "fulfillment:staging", commission_id: quote.commission_id, generation_provider_id: "provider:video:example", status: "generating" as const, outputs: []}));
+  const getFulfillment = vi.fn<PopuliRealizeClient["getFulfillment"]>(async () => ({protocol_version: "realize/1" as const, fulfillment_request_id: "fulfillment:staging", commission_id: quote.commission_id, generation_provider_id: "provider:video:example", status: "generating" as const, outputs: []}));
   const requestFulfillment = vi.fn();
   const provider: PopuliRealizeClient = {
     getCapabilities: async () => ({protocol_version: "realize/1", creator_id: creator.registration.agent_id, generation_provider_ids: ["provider:video:example"], capabilities: [{capability_id: "video:short-form", input_schema_uri: "https://provider.example.test/v1/realize/schemas/video", output_media_types: ["video/mp4"], max_duration_seconds: 15}], updated_at: now}),
@@ -115,6 +115,22 @@ describe("Realize API checkout integration", () => {
     expect(getFulfillment).toHaveBeenCalledOnce();
   });
 
+  it("withholds unverified output links from active orders and order history", async () => {
+    const {record, store, request, getFulfillment} = await setup();
+    const pending = {protocol_version: "realize/1" as const, fulfillment_request_id: "fulfillment:staging", commission_id: record.commission.commission_id,
+      generation_provider_id: "provider:video:example", status: "generating" as const,
+      outputs: [{uri: "https://artifacts.example.test/preview.mp4", media_type: "video/mp4", sha256: "a".repeat(64), byte_length: 1}]};
+    getFulfillment.mockResolvedValueOnce(pending);
+    const response = await request(`/v1/realize/commissions/${encodeURIComponent(record.commission.commission_id)}`);
+    expect(response.body.fulfillment_result).toMatchObject({status: "generating", outputs: []});
+    const saved = (await store.getRealizeCommission(record.commission.commission_id))!;
+    expect(saved.fulfillment_result?.outputs).toEqual([]);
+    // Historical orders can still carry a provider's unverified preview.
+    await store.updateRealizeCommission({...saved, fulfillment_result: pending}, saved.updated_at);
+    const history = await request("/v1/realize/commissions?limit=30");
+    expect(history.body.items[0].fulfillment_result.outputs).toEqual([]);
+  });
+
   it("honors the provider Retry-After without resubmitting generation", async () => {
     const {record, store, request, getFulfillment, requestFulfillment} = await setup();
     getFulfillment.mockRejectedValueOnce(new RealizeProviderHttpError(429, 60_000));
@@ -126,6 +142,21 @@ describe("Realize API checkout integration", () => {
     expect((await request(path)).status).toBe(200);
     expect(getFulfillment).toHaveBeenCalledOnce();
     expect(requestFulfillment).not.toHaveBeenCalled();
+  });
+
+  it("honors Retry-After when a poll races a manual review hold", async () => {
+    const {record, store, request, getFulfillment} = await setup();
+    getFulfillment.mockImplementationOnce(async () => {
+      const latest = (await store.getRealizeCommission(record.commission.commission_id))!;
+      await store.updateRealizeCommission({...latest, commission: {...latest.commission, state: "MANUAL_REVIEW"}, failure_reason: "retain this review reason"}, latest.updated_at);
+      throw new RealizeProviderHttpError(429, 60_000);
+    });
+    const before = Date.now();
+    const response = await request(`/v1/realize/commissions/${encodeURIComponent(record.commission.commission_id)}`);
+    expect(response.body.commission.state).toBe("MANUAL_REVIEW");
+    const saved = await store.getRealizeCommission(record.commission.commission_id);
+    expect(Date.parse(saved!.provider_poll_not_before!) - before).toBeGreaterThanOrEqual(60_000);
+    expect(saved?.failure_reason).toBe("retain this review reason");
   });
 
   it("holds an unbound legacy provider request instead of resubmitting it", async () => {
@@ -180,6 +211,11 @@ describe("Realize API checkout integration", () => {
       return app!.inject({method: "POST", url: "/v1/realize/webhooks/populi", payload: rawBody, headers: {"x-realize-webhook-id": deliveryId, "x-realize-webhook-timestamp": timestamp, "x-realize-webhook-signature": signature, "content-type": "application/json"}});
     }
     const failed = {protocol_version: "realize/1", fulfillment_request_id: "fulfillment:staging", commission_id: record.commission.commission_id, generation_provider_id: "provider:video:example", status: "failed", outputs: [], error_code: "GENERATION_PROVIDER_FAILED", completed_at: new Date().toISOString()};
+    // A transient write failure must leave the signed delivery eligible for retry.
+    vi.spyOn(store, "updateRealizeCommission").mockRejectedValueOnce(new Error("temporary write failure"));
+    const retryable = await callback("terminal-failure-1", failed);
+    expect(retryable.statusCode).toBe(503);
+    expect((await store.getRealizeWebhookDelivery("terminal-failure-1"))?.status).toBe("received");
     const rejected = await callback("terminal-failure-1", failed);
     expect(rejected.statusCode).toBe(200);
     expect((await store.getRealizeCommission(record.commission.commission_id))?.commission.state).toBe("REFUND_PENDING");

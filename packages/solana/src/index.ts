@@ -151,11 +151,11 @@ export async function submitCommitment(input: SubmitCommitmentInput): Promise<{s
   try {
     const confirmation = await connection.confirmTransaction(signature, input.commitment_level ?? "confirmed");
     if (confirmation.value.err) throw new Error("Solana transaction was rejected");
+    const finalized = await verifyFinalizedTransaction(input.rpc_url, signature, payload);
+    return {signature, finalized, payload_base64url: bytesToBase64Url(payload)};
   } catch (error) {
     throw new SolanaSubmissionUncertainError(error instanceof Error ? error.message : "Solana transaction confirmation failed", signature);
   }
-  const finalized = await verifyFinalizedTransaction(input.rpc_url, signature, payload);
-  return {signature, finalized, payload_base64url: bytesToBase64Url(payload)};
 }
 
 

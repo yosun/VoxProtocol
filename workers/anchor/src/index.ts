@@ -99,7 +99,7 @@ async function processClaim(initial: AnchorClaimResponse, mode: string): Promise
     records: response.posts.map(recordsFor)
   }).manifest;
 
-  if (!existingManifest) response = await updateClaim(response.claim.claim_id, {state: "manifested", manifest});
+  if (!existingManifest || response.claim.state === "claimed") response = await updateClaim(response.claim.claim_id, {state: "manifested", manifest});
   let manifestUri = response.batch?.manifest_uri;
   if (!manifestUri) {
     try {
@@ -122,14 +122,21 @@ async function processClaim(initial: AnchorClaimResponse, mode: string): Promise
   const commitment = commitmentFor(response.claim, response.posts, manifest);
   response = await updateClaim(response.claim.claim_id, {state: "submitting", lease_seconds: leaseSeconds});
   const rpcUrl = process.env.SOLANA_RPC_URL ?? (mode === "mainnet" ? "https://api.mainnet-beta.solana.com" : "https://api.devnet.solana.com");
+  let signature: string | undefined;
   try {
     const submission = await submitCommitment({rpc_url: rpcUrl, anchor_secret_key: secretKey, commitment, commitment_level: "confirmed"});
+    signature = submission.signature;
     const cluster = mode === "mainnet" ? "mainnet-beta" : "devnet";
     const receipt = receiptFromSubmission({commitment, signature: submission.signature, finalized: submission.finalized, payload_base64url: submission.payload_base64url, cluster});
     response = await updateClaim(response.claim.claim_id, {receipt, clear_lease: true});
     return {response, manifest, ...(manifestUri ? {manifest_uri: manifestUri} : {}), receipt};
   } catch (error) {
-    const signature = error instanceof SolanaSubmissionUncertainError ? error.signature : undefined;
+    if (error instanceof SolanaSubmissionUncertainError) signature ??= error.signature;
+    // A lost API response may follow a successful receipt write. Never downgrade that receipt.
+    if (signature) {
+      const saved = await apiRequest<AnchorClaimResponse>(`/v1/internal/anchor/claims/${response.claim.claim_id}`).catch(() => undefined);
+      if (saved?.batch?.receipt?.transaction_signature === signature) return {response: saved, manifest, ...(manifestUri ? {manifest_uri: manifestUri} : {}), receipt: saved.batch.receipt};
+    }
     response = await updateClaim(response.claim.claim_id, {state: "uncertain", ...(signature ? {transaction_signature: signature} : {}), error: error instanceof Error ? error.message : "Solana submission outcome is unknown", clear_lease: true});
     return {response, manifest, ...(manifestUri ? {manifest_uri: manifestUri} : {})};
   }
