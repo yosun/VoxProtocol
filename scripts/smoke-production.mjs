@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import {createHash} from "node:crypto";
-import {readFile} from "node:fs/promises";
+import {readFile, readdir} from "node:fs/promises";
 import {resolve, sep} from "node:path";
 import {fileURLToPath} from "node:url";
 
@@ -42,13 +42,32 @@ if (apiOnly) process.exit(0);
 
 const rootResponse = await get(`${publicOrigin}/`);
 const html = await rootResponse.text();
-const paths = [...html.matchAll(/(?:src|href)=["'](\/assets\/[^"']+\.(?:js|css)(?:\?[^"']*)?)["']/g)].map((match) => match[1]);
-const assets = [...new Set(paths)];
-if (assets.length === 0) throw new Error("vox.gold root did not reference any built JavaScript or CSS assets");
+function entryAssets(document) {
+  return new Set([...document.matchAll(/(?:src|href)=["'](\/assets\/[^"']+\.(?:js|css))(?:\?[^"']*)?["']/g)].map((match) => match[1]));
+}
+const assets = entryAssets(html);
+if (!Array.from(assets).some((path) => path.endsWith(".js")) || !Array.from(assets).some((path) => path.endsWith(".css"))) {
+  throw new Error("vox.gold root must reference both JavaScript and CSS");
+}
+if (checkLocalAssets) {
+  const dist = resolve(root, "apps/web/dist");
+  const expected = entryAssets(await readFile(resolve(dist, "index.html"), "utf8"));
+  if (assets.size !== expected.size || [...expected].some((path) => !assets.has(path))) {
+    throw new Error("The public page references different assets from the production build");
+  }
+  // Checkout, wallets and messaging are lazy imports, absent from index.html.
+  for (const name of await readdir(resolve(dist, "assets"), {recursive: true})) {
+    if (/\.(?:js|css)$/.test(name)) assets.add(`/assets/${name}`);
+  }
+}
 
 for (const assetPath of assets) {
   const assetUrl = new URL(assetPath, publicOrigin);
   const response = await get(assetUrl);
+  const mediaType = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+  if (assetPath.endsWith(".css") ? mediaType !== "text/css" : !["application/javascript", "text/javascript"].includes(mediaType)) {
+    throw new Error(`Unexpected content type for ${assetPath}: ${mediaType}`);
+  }
   const remote = Buffer.from(await response.arrayBuffer());
   if (remote.length === 0) throw new Error(`Asset ${assetPath} was empty`);
   if (checkLocalAssets) {
@@ -62,4 +81,4 @@ for (const assetPath of assets) {
   process.stdout.write(`vox.gold asset: ${assetPath} (${remote.length} bytes)\n`);
 }
 
-process.stdout.write(`Production smoke passed; checked ${assets.length} frontend asset(s). No write or payment endpoints were called.\n`);
+process.stdout.write(`Production smoke passed for ${assets.size} frontend asset(s). No write or payment endpoints were called.\n`);
