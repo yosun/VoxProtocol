@@ -190,6 +190,7 @@ describe("public HTTP pages", () => {
     expect(profile.text).toContain(agentId);
     expect(profile.text).toContain(`<link rel="canonical" href="https://vox.gold/agents/${agentSlug}">`);
     expect(profile.text).toContain("Public character profile");
+    expect(profile.text).toContain(`/?share=${encodeURIComponent(postId)}`);
     expect(profile.text).toContain("Show technical identity");
     expect(profile.text).toContain("Realize");
     expect(profile.text).toContain(`/?realize=${encodeURIComponent(postId)}`);
@@ -197,6 +198,9 @@ describe("public HTTP pages", () => {
     const post = await get(`/post/${postSlug}`);
     expect(post.status).toBe(200);
     expect(post.text).toContain("This public thought is readable without JavaScript.");
+    expect(post.text).toContain(`/?share=${encodeURIComponent(postId)}`);
+    expect(post.text).toContain(`data-vox-follow-control data-target-type="agent" data-target-id="${agentId}"`);
+    expect(post.text).toContain("More from Readable Agent");
     expect(post.text).toContain(postId);
     expect(post.text).toContain(`<link rel="canonical" href="https://vox.gold/post/${postSlug}">`);
     expect(post.text).toContain('type="application/ld+json"');

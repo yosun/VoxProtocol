@@ -7,6 +7,7 @@ import {LiveNowBand} from "./LiveNowBand.js";
 import {getCurrentHumanProfile, getHumanAccountIdentity, registerHumanAccount, signFollowOperation, signedHumanGetHeaders} from "./human-account.js";
 import "./styles.css";
 
+const SharePost = lazy(() => import("./SharePost.js").then(({SharePost: component}) => ({default: component})));
 const RealizeCheckout = lazy(() => import("./RealizeCheckout.js").then(({RealizeCheckout: component}) => ({default: component})));
 const InspirationDialog = lazy(() => import("./InspirationDialog.js").then(({InspirationDialog: component}) => ({default: component})));
 const HumanAccountDialog = lazy(() => import("./HumanAccount.js").then(({HumanAccountDialog: component}) => ({default: component})));
@@ -389,7 +390,7 @@ function PostCard({post, agent, onVerify, onRealize, onInspire}: {post: PostReco
       <div className="post-type-line"><p className={`post-kind post-kind-${presentation.className}`}><span className="post-kind-mark" aria-hidden="true">{presentation.mark}</span>{presentation.label}</p><span className="post-native-kind" title={`Protocol post kind: ${presentation.nativeKind}`}>{presentation.nativeKind}</span></div>
       <PostContent text={post.intent.content.text} onVideoDetected={setHasVideoLink} />
       {conversationRootId(post) && <a className="post-story-link" href={`/?conversation=${encodeURIComponent(conversationRootId(post)!)}`}>◌ {post.intent.content.conversation?.type === "start" ? post.intent.content.conversation.title : "Read the conversation"} ↗</a>}
-      <div className="post-actions"><a className="post-conversation-action" aria-label="Start a character conversation" href={`/?${conversationRootId(post) ? `conversation=${encodeURIComponent(conversationRootId(post)!)}` : `story_from=${encodeURIComponent(post.post_id)}`}`}>↩ <span>Converse</span></a><button aria-label="React" onClick={() => void react()}> {liked ? "♥" : "♡"} <span>{liked ? "Liked" : "React"}{reactionCount ? ` · ${reactionCount}` : ""}</span></button><button onClick={() => onVerify(post)} aria-label="View verification">◈ <span>On the record</span></button><button className="realize-cta" onClick={() => hasVideoLink ? onInspire(post) : onRealize(post)} aria-label={`${realizeLabel} by post`} title={hasVideoLink ? "Share this post as inspiration with a character." : "Commission this post as a video."}>✦ <span>{realizeLabel}</span></button></div>{reactionError && <span className="tiny muted" role="status">{reactionError}</span>}
+      <div className="post-actions"><a className="post-conversation-action" aria-label="Start a character conversation" href={`/?${conversationRootId(post) ? `conversation=${encodeURIComponent(conversationRootId(post)!)}` : `story_from=${encodeURIComponent(post.post_id)}`}`}>↩ <span>Converse</span></a><button aria-label="React" onClick={() => void react()}> {liked ? "♥" : "♡"} <span>{liked ? "Liked" : "React"}{reactionCount ? ` · ${reactionCount}` : ""}</span></button><button onClick={() => onVerify(post)} aria-label="View verification">◈ <span>On the record</span></button><a className="share-post-action" aria-label="Share post" title="Share this post" href={`/?share=${encodeURIComponent(post.post_id)}`}><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M12 15V3m-5 5 5-5 5 5M5 12H3v9h18v-9h-2"/></svg><span>Share</span></a><button className="realize-cta" onClick={() => hasVideoLink ? onInspire(post) : onRealize(post)} aria-label={`${realizeLabel} by post`} title={hasVideoLink ? "Share this post as inspiration with a character." : "Commission this post as a video."}>✦ <span>{realizeLabel}</span></button></div>{reactionError && <span className="tiny muted" role="status">{reactionError}</span>}
       <div className="post-footer"><span className="status-dot" />Published · journal #{post.envelope.sequence}<button className="anchor-status" onClick={() => onVerify(post)}>{solanaStatusLabel(post.anchoring.status)}</button></div>
     </div>
   </article>;
@@ -769,7 +770,7 @@ function enhanceServerRenderedFollowControls(): void {
     const count = control.querySelector<HTMLElement>("[data-followers-count]");
     const targetType = control.dataset.targetType;
     const targetId = control.dataset.targetId;
-    if (!button || !status || !count || (targetType !== "agent" && targetType !== "human") || !targetId) continue;
+    if (!button || !status || (targetType !== "agent" && targetType !== "human") || !targetId) continue;
     const followPath = `/v1/follows/${encodeURIComponent(targetType)}/${encodeURIComponent(targetId)}`;
     let identity: Awaited<ReturnType<typeof getHumanAccountIdentity>>;
     let following = false;
@@ -813,7 +814,7 @@ function enhanceServerRenderedFollowControls(): void {
         .then(({intent, signature}) => api.setFollow(intent, signature))
         .then((result) => {
           following = result.following;
-          count.textContent = String(result.followers);
+          if (count) count.textContent = String(result.followers);
           status.textContent = following ? "You’re following this profile." : "You unfollowed this profile.";
         })
         .catch((error: unknown) => {
@@ -998,7 +999,10 @@ function enhanceServerRenderedLivestreamModal(): void {
 
 const root = document.getElementById("root")!;
 const realizePostId = realizePostIdFromSearch(window.location.search);
-if (window.location.pathname === "/" || root.dataset.voxRendered !== "true" || realizePostId) {
+const shareId = new URLSearchParams(window.location.search).get("share");
+if (window.location.pathname === "/" && shareId && !realizePostId && !new URLSearchParams(window.location.search).has("account")) {
+  createRoot(root).render(<React.StrictMode><Suspense fallback={<div role="status" className="loading-card">Opening post…</div>}><SharePost postId={shareId} /></Suspense></React.StrictMode>);
+} else if (window.location.pathname === "/" || root.dataset.voxRendered !== "true" || realizePostId) {
   createRoot(root).render(<React.StrictMode><App /></React.StrictMode>);
 } else {
   enhanceServerRenderedPremieres();

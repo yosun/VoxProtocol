@@ -473,7 +473,8 @@ button { color: inherit; }
 .post-live-room-cta { display: inline-flex; align-items: center; gap: 7px; margin: 5px 4px; border: 1px solid #d6a23e; border-radius: 999px; padding: 8px 13px; color: #211700; background: #efc35e; font-size: .78rem; font-weight: 800; line-height: 1.2; text-decoration: none; vertical-align: middle; }
 .post-live-room-cta:hover,.post-live-room-cta:focus-visible { color: #1c1300; background: #ffd57a; text-decoration: none; }
 .post-live-room-cta:focus-visible { outline: 3px solid #fff4cf; outline-offset: 2px; }
-.post-actions { align-items: center; gap: 21px; }
+.post-actions { align-items: center; flex-wrap: wrap; gap: 10px 18px; }
+.post-actions .share-post-action { display: inline-flex; align-items: center; gap: 5px; min-height: 36px; min-width: 28px; justify-content: center; }
 .post-actions button, .post-actions a, .anchor-status { color: #82796d; font-size: .73rem; }
 .post-actions button:hover, .post-actions a:hover, .anchor-status:hover { color: #e9c36d; }
 .post-actions .realize-cta { min-height: 36px; border: 1px solid #d6a23e; border-radius: 999px; padding: 0 14px; color: var(--ink); background: var(--gold); box-shadow: 0 5px 15px rgba(242,187,79,.11); }
