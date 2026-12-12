@@ -322,7 +322,7 @@ function voxCharacterBadge(): string {
 }
 
 function sharePostLink(post: StoredPost): string {
-  return `<a class="text-link" href="/?share=${segment(post.post_id)}">Share post</a>`;
+  return `<a class="text-link" href="/?share=${encodeURIComponent(post.post_id)}">Share post</a>`;
 }
 
 function conversationAction(post: StoredPost): string {
