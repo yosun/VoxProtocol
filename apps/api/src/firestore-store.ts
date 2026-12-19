@@ -1,5 +1,5 @@
 import {conflictsWithMintNonce, reservesMintNonce} from "./nft-nonce.js";
-import {FieldValue, Firestore, type QueryDocumentSnapshot} from "@google-cloud/firestore";
+import firestore, {FieldValue, Firestore, type QueryDocumentSnapshot} from "@google-cloud/firestore";
 import {canTransitionRealizeCommission, canonicalBytes, journalEnvelopeHashHex, journalSigningPayload, signBytes, type AgentProfileUpdateV1, type AgentRegistrationV1, type AnchorObligation, type HumanRegistrationV1, type JournalEnvelopeUnsignedV1} from "@vox/protocol";
 import {createHash, randomUUID} from "node:crypto";
 import {AsyncMutex} from "./mutex.js";
@@ -1481,10 +1481,14 @@ export class FirestoreStore implements VoxStore {
   async react(postId: string, actorId: string, reaction: "like"): Promise<{post_id: string; reaction: "like"; count: number; reacted: boolean}> {
     const key = Buffer.from(`${postId}\0${actorId}\0${reaction}`).toString("base64url");
     const ref = this.reactions.doc(key);
-    const existing = await ref.get();
-    if (!existing.exists) await ref.create({post_id: postId, actor_id: actorId, reaction, created_at: new Date().toISOString()} satisfies ReactionRecord);
-    const countSnapshot = await this.reactions.where("post_id", "==", postId).where("reaction", "==", reaction).get();
-    return {post_id: postId, reaction, count: countSnapshot.size, reacted: true};
+    try {
+      await ref.create({post_id: postId, actor_id: actorId, reaction, created_at: new Date().toISOString()} satisfies ReactionRecord);
+    } catch (error) {
+      // A retry or a second tab may have already created this exact reaction.
+      if (!(error instanceof Error && "code" in error && error.code === firestore.GrpcStatus.ALREADY_EXISTS)) throw error;
+    }
+    const countSnapshot = await this.reactions.where("post_id", "==", postId).where("reaction", "==", reaction).count().get();
+    return {post_id: postId, reaction, count: countSnapshot.data().count, reacted: true};
   }
 
   private followDocumentId(followerId: string, targetType: "agent" | "human", targetId: string): string {

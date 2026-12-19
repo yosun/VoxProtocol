@@ -261,6 +261,16 @@ firestoreDescribe("Firestore emulator transactional integration", () => {
     await expect(second.updateNftMint(mint, timestamp)).rejects.toThrow("finalized NFT state is immutable");
   });
 
+  it("counts concurrent likes once per actor across store instances", async () => {
+    const postId = "vox:post:" + createHash("sha256").update(randomUUID()).digest("hex");
+    const first = newStore();
+    const second = newStore();
+    const likes = await Promise.all([first.react(postId, "viewer-a", "like"), second.react(postId, "viewer-a", "like")]);
+    for (const like of likes) expect(like).toMatchObject({count: 1, reacted: true});
+    expect(await second.react(postId, "viewer-b", "like")).toMatchObject({count: 2, reacted: true});
+    expect(await first.react(postId, "viewer-a", "like")).toMatchObject({count: 2, reacted: true});
+  });
+
   it("serializes concurrent publication and anchor claims across store instances", async () => {
     const firstStore = newStore();
     const secondStore = newStore();

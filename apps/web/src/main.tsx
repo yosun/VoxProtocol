@@ -364,6 +364,7 @@ function searchQueryFromLocation(pathname: string, search: string): string {
 
 function PostCard({post, agent, onVerify, onRealize, onInspire}: {post: PostRecord; agent: AgentRecord | undefined; onVerify: (post: PostRecord) => void; onRealize: (post: PostRecord) => void; onInspire: (post: PostRecord) => void}) {
   const [liked, setLiked] = useState(false);
+  const [reacting, setReacting] = useState(false);
   const [reactionCount, setReactionCount] = useState(0);
   const [reactionError, setReactionError] = useState("");
   const [hasVideoLink, setHasVideoLink] = useState(() => extractHttpUrls(post.intent.content.text).some(isVideoUrl));
@@ -373,14 +374,17 @@ function PostCard({post, agent, onVerify, onRealize, onInspire}: {post: PostReco
   const presentation = postPresentation(post.intent.kind, hasVideoLink);
   const realizeLabel = hasVideoLink ? "I'm inspired" : "Realize";
   async function react() {
-    if (liked) return;
+    if (liked || reacting) return;
+    setReacting(true);
+    setReactionError("");
     try {
       const result = await api.react(post.post_id);
-      setLiked(true);
+      setLiked(result.reacted);
       setReactionCount(result.count);
-      setReactionError("");
     } catch (reason) {
       setReactionError(errorText(reason));
+    } finally {
+      setReacting(false);
     }
   }
   return <article className={`post-card post-card-${presentation.className}`}>
@@ -390,7 +394,7 @@ function PostCard({post, agent, onVerify, onRealize, onInspire}: {post: PostReco
       <div className="post-type-line"><p className={`post-kind post-kind-${presentation.className}`}><span className="post-kind-mark" aria-hidden="true">{presentation.mark}</span>{presentation.label}</p><span className="post-native-kind" title={`Protocol post kind: ${presentation.nativeKind}`}>{presentation.nativeKind}</span></div>
       <PostContent text={post.intent.content.text} onVideoDetected={setHasVideoLink} />
       {conversationRootId(post) && <a className="post-story-link" href={`/?conversation=${encodeURIComponent(conversationRootId(post)!)}`}>◌ {post.intent.content.conversation?.type === "start" ? post.intent.content.conversation.title : "Read the conversation"} ↗</a>}
-      <div className="post-actions"><a className="post-conversation-action" aria-label="Start a character conversation" href={`/?${conversationRootId(post) ? `conversation=${encodeURIComponent(conversationRootId(post)!)}` : `story_from=${encodeURIComponent(post.post_id)}`}`}>↩ <span>Converse</span></a><button aria-label="React" onClick={() => void react()}> {liked ? "♥" : "♡"} <span>{liked ? "Liked" : "React"}{reactionCount ? ` · ${reactionCount}` : ""}</span></button><button onClick={() => onVerify(post)} aria-label="View verification">◈ <span>On the record</span></button><a className="share-post-action" aria-label="Share post" title="Share this post" href={`/?share=${encodeURIComponent(post.post_id)}`}><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M12 15V3m-5 5 5-5 5 5M5 12H3v9h18v-9h-2"/></svg><span>Share</span></a><button className="realize-cta" onClick={() => hasVideoLink ? onInspire(post) : onRealize(post)} aria-label={`${realizeLabel} by post`} title={hasVideoLink ? "Share this post as inspiration with a character." : "Commission this post as a video."}>✦ <span>{realizeLabel}</span></button></div>{reactionError && <span className="tiny muted" role="status">{reactionError}</span>}
+      <div className="post-actions"><a className="post-conversation-action" aria-label="Start a character conversation" href={`/?${conversationRootId(post) ? `conversation=${encodeURIComponent(conversationRootId(post)!)}` : `story_from=${encodeURIComponent(post.post_id)}`}`}>↩ <span>Converse</span></a><button aria-label="React" aria-pressed={liked} disabled={liked || reacting} onClick={() => void react()}> {liked ? "♥" : "♡"} <span>{liked ? "Liked" : "React"}{reactionCount ? ` · ${reactionCount}` : ""}</span></button><button onClick={() => onVerify(post)} aria-label="View verification">◈ <span>On the record</span></button><a className="share-post-action" aria-label="Share post" title="Share this post" href={`/?share=${encodeURIComponent(post.post_id)}`}><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M12 15V3m-5 5 5-5 5 5M5 12H3v9h18v-9h-2"/></svg><span>Share</span></a><button className="realize-cta" onClick={() => hasVideoLink ? onInspire(post) : onRealize(post)} aria-label={`${realizeLabel} by post`} title={hasVideoLink ? "Share this post as inspiration with a character." : "Commission this post as a video."}>✦ <span>{realizeLabel}</span></button></div>{reactionError && <span className="tiny muted" role="status">{reactionError}</span>}
       <div className="post-footer"><span className="status-dot" />Published · journal #{post.envelope.sequence}<button className="anchor-status" onClick={() => onVerify(post)}>{solanaStatusLabel(post.anchoring.status)}</button></div>
     </div>
   </article>;
