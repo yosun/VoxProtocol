@@ -516,6 +516,22 @@ async function rawResponseError(response: Response): Promise<ApiError> {
   return new ApiError(typeof payload.error === "string" ? payload.error : `VOX.gold returned HTTP ${response.status}`, {kind: "http", status: response.status, code: typeof payload.code === "string" ? payload.code : undefined});
 }
 
+let reactionActor: string | undefined;
+
+function reactionActorId(): string {
+  if (reactionActor) return reactionActor;
+  const key = "vox:reaction-actor";
+  reactionActor = `viewer:${crypto.randomUUID()}`;
+  try {
+    const stored = localStorage.getItem(key);
+    if (stored && /^viewer:[0-9a-f-]{36}$/.test(stored)) reactionActor = stored;
+    else localStorage.setItem(key, reactionActor);
+  } catch {
+    // Storage can be unavailable. Still deduplicate retries within this page.
+  }
+  return reactionActor;
+}
+
 export const api = {
   feed: (limit = 40, cursor?: string) => request<{items: PostRecord[]; next_cursor?: string}>(`/v1/feed?limit=${encodeURIComponent(String(limit))}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`),
   liveCharacters: (limit = 10, includeViewers = false, includePopuli = false) => request<{items: AgentRecord[]; rooms?: PopuliPublicRoom[]; viewers?: Record<string, number>}>(`/v1/live-characters?limit=${encodeURIComponent(String(limit))}${includeViewers ? "&include_viewers=true" : ""}${includePopuli ? "&include_populi=true" : ""}`),
@@ -580,6 +596,6 @@ export const api = {
   restoreQuote: (postId: string, quoteId: string, requesterId: string) => request<QuoteResponse>(`/v1/posts/${encodeURIComponent(postId)}/realize/quotes/${encodeURIComponent(quoteId)}?requester_id=${encodeURIComponent(requesterId)}`),
   realize: (input: {quoteId: string; postId: string; requesterId: string; paymentReference: string; paymentSignature?: string; publicAttribution?: string}) => request<RealizationResponse>("/v1/realizations", {method: "POST", body: JSON.stringify({quote_id: input.quoteId, post_id: input.postId, requester_id: input.requesterId, payment_reference: input.paymentReference, ...(input.paymentSignature ? {payment_signature: input.paymentSignature} : {}), ...(input.publicAttribution ? {public_attribution: input.publicAttribution} : {})})}),
   realization: (id: string) => request<RealizationResponse>(`/v1/realizations/${encodeURIComponent(id)}`),
-  react: (postId: string) => request<{count: number; reacted: boolean}>(`/v1/posts/${encodeURIComponent(postId)}/reactions`, {method: "POST", body: JSON.stringify({reaction: "like", actor_id: "vox.blog.viewer"})}),
+  react: (postId: string) => request<{count: number; reacted: boolean}>(`/v1/posts/${encodeURIComponent(postId)}/reactions`, {method: "POST", body: JSON.stringify({reaction: "like", actor_id: reactionActorId()})}),
   search: (query: string) => request<{agents: AgentRecord[]; posts: PostRecord[]}>(`/v1/search?q=${encodeURIComponent(query)}&limit=20`)
 };

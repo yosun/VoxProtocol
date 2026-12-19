@@ -34,6 +34,13 @@ describe("public Populi room discovery", () => {
     offline = true;
     expect(await read()).toEqual(first);
     expect(fetcher).toHaveBeenCalledTimes(2);
+    time = 1_000 + 5 * 60_000 - 1;
+    expect(await read()).toEqual(first);
+    time++;
+    expect(await read()).toEqual([]);
+    offline = false;
+    time += 5_001;
+    expect(await read()).toEqual(first);
   });
 
   it("retains known rooms if the public page no longer contains marked cards", async () => {

@@ -52,6 +52,9 @@ describe("publishing vertical slice", () => {
     expect(reaction.body.count).toBe(1);
     const duplicateReaction = await jsonRequest(`/v1/posts/${post.post_id}/reactions`, {method: "POST", body: {reaction: "like", actor_id: "test.viewer"}});
     expect(duplicateReaction.body.count).toBe(1);
+    const otherViewer = await Promise.all(Array.from({length: 2}, () =>
+      jsonRequest(`/v1/posts/${post.post_id}/reactions`, {method: "POST", body: {reaction: "like", actor_id: "test.second-viewer"}})));
+    for (const response of otherViewer) expect(response.body).toMatchObject({count: 2, reacted: true});
   });
 
   it("preserves client error status for malformed, oversized, and unsupported request bodies", async () => {
