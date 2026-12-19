@@ -165,3 +165,27 @@ test("Explore all shows every loaded character beyond the sidebar preview", asyn
   await expect(page.locator(".discover-grid h3")).toHaveText(names);
   await expect(page.locator(".mini-agent")).toHaveCount(3);
 });
+
+test("directory refresh replaces changed VOX agents and removes the last public room", async ({page}) => {
+  let username = "bob";
+  let rooms = [{username: "moss", display_name: "Moss"}];
+  await page.route("http://localhost:8787/**", (route) => {
+    const live = new URL(route.request().url()).pathname === "/v1/live-characters";
+    const items = username ? [{
+      registration: {agent_id: "vox:agent:1", username, display_name: username, handle: username + "@cruelty.cam"},
+      profile: {livestream: {provider: "populi", username}}
+    }] : [];
+    return route.fulfill({json: live ? {items, rooms} : {items: []}});
+  });
+  await page.route("https://populi.cam/**", (route) => route.fulfill({contentType: "text/html", body: "Preview"}));
+  await page.goto("/");
+  const names = page.locator(".live-stream-identity span");
+  await expect(names).toHaveText(["@bob", "@moss"]);
+  username = "luna";
+  rooms = [];
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(names).toHaveText(["@luna"]);
+  username = "";
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(page.locator(".live-now-empty")).toBeVisible();
+});

@@ -30,6 +30,7 @@ export function parsePopuliPublicRooms(html: string): PopuliPublicRoom[] {
 export function createPopuliPublicRoomReader(fetcher: typeof fetch = fetch, now: () => number = Date.now) {
   let rooms: PopuliPublicRoom[] = [];
   let expiresAt = 0;
+  let staleUntil = 0;
   let pending: Promise<PopuliPublicRoom[]> | undefined;
   return async (): Promise<PopuliPublicRoom[]> => {
     if (pending) return pending;
@@ -43,10 +44,14 @@ export function createPopuliPublicRoomReader(fetcher: typeof fetch = fetch, now:
         const parsed = parsePopuliPublicRooms(html);
         if (!parsed.length) throw new Error("Populi directory has no marked public rooms");
         rooms = parsed;
-        expiresAt = now() + 30_000;
+        const fetchedAt = now();
+        expiresAt = fetchedAt + 30_000;
+        staleUntil = fetchedAt + 5 * 60_000;
       } catch {
         // Keep the last public directory briefly if the source is unavailable.
-        expiresAt = now() + 5_000;
+        const failedAt = now();
+        if (failedAt >= staleUntil) rooms = [];
+        expiresAt = rooms.length ? Math.min(failedAt + 5_000, staleUntil) : failedAt + 5_000;
       }
       return rooms;
     })().finally(() => { pending = undefined; });

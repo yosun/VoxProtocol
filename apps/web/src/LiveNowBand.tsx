@@ -149,14 +149,18 @@ function LiveStreamCard({character, onViewersChange}: {character: LiveCharacter;
   </article>;
 }
 
-export function LiveNowBand({agents, liveAgents, publicRooms, loading, feedError}: {agents: Record<string, AgentRecord>; liveAgents: AgentRecord[]; publicRooms: PopuliPublicRoom[]; loading: boolean; feedError: boolean}) {
+export function LiveNowBand({agents, liveAgents, publicRooms, loading, feedError, onLiveAgents}: {onLiveAgents: (agents: AgentRecord[]) => void; agents: Record<string, AgentRecord>; liveAgents: AgentRecord[]; publicRooms: PopuliPublicRoom[]; loading: boolean; feedError: boolean}) {
   const [viewerCounts, setViewerCounts] = useState<Record<string, number>>({});
   const [candidateViewerCounts, setCandidateViewerCounts] = useState<Record<string, number>>({});
   const [discoveredRooms, setDiscoveredRooms] = useState(publicRooms);
   useEffect(() => { setDiscoveredRooms(publicRooms); }, [publicRooms]);
   const characters = useMemo(() => {
+    // Only use the feed as a fallback for legacy handles. A feed snapshot
+    // must not resurrect a signed livestream removed from the directory.
     const combined = new Map(liveAgents.map((agent) => [agent.registration.agent_id, agent] as const));
-    for (const agent of Object.values(agents)) combined.set(agent.registration.agent_id, agent);
+    for (const agent of Object.values(agents)) {
+      if (agent.profile?.livestream === undefined && !combined.has(agent.registration.agent_id)) combined.set(agent.registration.agent_id, agent);
+    }
     const discovered = discoverLiveCharacters(Object.fromEntries(combined), discoveredRooms);
     const byUsername = new Map(discovered.map((character) => [character.username, character] as const));
     const candidates = new Map<string, LiveCharacter>();
@@ -167,17 +171,19 @@ export function LiveNowBand({agents, liveAgents, publicRooms, loading, feedError
     for (const character of discovered) candidates.set(character.username, character);
     return [...candidates.values()].slice(0, 10);
   }, [agents, liveAgents, discoveredRooms]);
+  const includeViewers = characters.length > 5;
   useEffect(() => {
-    if (!POPULI_DIRECTORY_AVAILABLE) return;
+    if (!POPULI_DIRECTORY_AVAILABLE || loading) return;
     let cancelled = false;
     let inFlight = false;
     const refresh = async () => {
       if (document.visibilityState !== "visible" || inFlight) return;
       inFlight = true;
       try {
-        const result = await api.liveCharacters(10, characters.length > 5, true);
+        const result = await api.liveCharacters(10, includeViewers, true);
         if (!cancelled) {
-          if (result.rooms?.length) setDiscoveredRooms((current) => JSON.stringify(current) === JSON.stringify(result.rooms) ? current : result.rooms!);
+          onLiveAgents(result.items.filter((agent) => agent.profile?.livestream?.provider === "populi"));
+          if (result.rooms) setDiscoveredRooms(result.rooms);
           if (result.viewers) setCandidateViewerCounts(Object.fromEntries(Object.entries(result.viewers).filter(([, viewers]) => Number.isSafeInteger(viewers) && viewers >= 0)));
         }
       } catch {
@@ -195,7 +201,7 @@ export function LiveNowBand({agents, liveAgents, publicRooms, loading, feedError
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [characters]);
+  }, [includeViewers, loading, onLiveAgents]);
   const reportViewers = useCallback((username: string, viewers: number | null) => {
     setViewerCounts((current) => {
       if (viewers === null) {

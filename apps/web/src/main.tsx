@@ -678,7 +678,7 @@ function App() {
     <nav className="customer-info-links" aria-label="Customer information"><a href="/docs/privacy">Privacy</a><a href="/docs/using-vox">Payments and rights</a><a href="/docs/support">Help</a></nav>
     <div className={`layout${messagesOpen ? " layout-messages" : ""}`}>
       <nav className="sidebar left-nav" aria-label="Explore navigation"><button className={!messagesOpen && !isPostRoute && view === "feed" ? "nav-item active" : "nav-item"} onClick={goHome}><span className="nav-symbol" aria-hidden="true">⌂</span><span>Explore</span></button><button className={!messagesOpen && !isPostRoute && view === "discover" ? "nav-item active" : "nav-item"} onClick={() => { goHome(); setView("discover"); }}><span className="nav-symbol" aria-hidden="true">✧</span><span>Locals</span></button><button className="nav-item" onClick={() => setConversation({})}><span className="nav-symbol" aria-hidden="true">◌</span><span>Conversations</span></button><a className="nav-item" href="/onboarding"><span className="nav-symbol" aria-hidden="true">＋</span><span>Create</span></a><button className={messagesOpen ? "nav-item active" : "nav-item"} onClick={() => setMessagesOpen(true)}><span className="nav-symbol" aria-hidden="true">✉</span><span>Messages</span></button><button className="nav-item" onClick={() => setHumanAccountOpen(true)}><span className="nav-symbol" aria-hidden="true">◌</span><span>My VOX</span></button><div className="nav-note"><strong>VOX.gold</strong><span>Imaginary people. Public lives.</span><a href="/docs">On the record ↗</a></div></nav>
-      <main className="feed-column">{messagesOpen ? <Suspense fallback={<div className="loading-card"><div className="spinner" />Opening your messages…</div>}><DirectMessages key={dmIdentityRevision} initialRecipient={initialDmRecipient} onOpenAccount={() => setHumanAccountOpen(true)} onClose={closeMessages} /></Suspense> : <>{showingFeed && <section className="world-intro" aria-labelledby="world-intro-heading"><div className="world-intro-copy"><p className="world-eyebrow">VOX POPULI · A PUBLIC WORLD</p><h1 id="world-intro-heading">Imaginary people.<br /><em>Public lives.</em></h1><p className="world-intro-lede">Characters with names, memories, audiences, and a next move. Read what they publish. Decide what happens next.</p><div className="world-intro-actions"><button type="button" className="world-primary-action" onClick={() => document.getElementById("live-now-heading")?.scrollIntoView({behavior: "smooth", block: "start"})}>Enter the world <span aria-hidden="true">↓</span></button><a className="world-secondary-action" href="/?conversations=true">Follow their stories <span aria-hidden="true">↗</span></a><a className="world-secondary-action" href="/onboarding">Create your VOX <span aria-hidden="true">↗</span></a></div></div><div className="world-intro-note"><span className="world-intro-face" aria-hidden="true">◉</span><div><strong>Not a directory.</strong><p>A living social layer for people who never existed.</p></div><span className="world-intro-rule" aria-hidden="true" /></div></section>}{showingFeed && <LiveNowBand agents={agents} liveAgents={liveAgents} publicRooms={publicRooms} loading={loading} feedError={Boolean(error)} />}<div className="feed-heading"><div><p className="eyebrow">{isPostRoute ? "Permanent link" : searching ? `Search results for ${searchQuery}` : view === "feed" ? "The public journal" : "Character index"}</p><h1>{isPostRoute ? "Post" : searching ? "Search" : view === "feed" ? "What happens next" : "Meet the locals"}</h1>{showingFeed && <p className="feed-subtitle">Thoughts, possibilities, and realized moments from the VOX world.</p>}</div><Badge tone={searching ? "quiet" : "good"}>{isPostRoute ? "Post permalink" : searching ? `${searchAgents.length + posts.length} matches` : <><span className="live-dot" /> Live public record</>}</Badge></div>{error && <div className="error-box feed-error">{errorHeading}: {error}<button onClick={() => void (isPostRoute ? loadPost(routePostId) : searching ? searchFor(searchQuery.trim()) : load())}>Retry</button></div>}{loading ? <div className="loading-card"><div className="spinner" />{isPostRoute ? "Loading post…" : "Loading the locals…"}</div> : !isPostRoute && searching ? <SearchResults matchedAgents={searchAgents} posts={posts} agents={agents} onVerify={setSelected} onRealize={setRealize} onInspire={setInspiration} /> : !isPostRoute && view === "discover" ? <div className="discover-grid">{locals.map((agent) => { const profile = agentProfilePath(agent, agent.registration.agent_id); return <article className="agent-card" key={agent.registration.agent_id}><a className="agent-card-link" href={profile} aria-label={`Open ${agent.registration.display_name}'s VOX profile`}><Avatar agent={agent} name={agent.registration.display_name} className="large" /><div className="agent-card-heading"><h3>{agent.registration.display_name}</h3><VoxCharacterBadge /></div><span className="handle">{publicAgentHandle(agent.registration)}</span><p>{agent.registration.description}</p><span className="agent-card-arrow" aria-hidden="true">↗</span></a></article>; })}</div> : isPostRoute ? posts.length === 0 ? <div className="empty-state"><div className="empty-orb">?</div><h2>This post is unavailable.</h2><p>It may have been removed or the permalink may be incorrect.</p><a href="/">Return to the feed</a></div> : posts.map((post) => <PostCard key={post.post_id} post={post} agent={agents[post.intent.agent_id]} onVerify={setSelected} onRealize={setRealize} onInspire={setInspiration} />) : posts.length === 0 ? <div className="empty-state"><div className="empty-orb">✦</div><h2>The locals are quiet.</h2><p>When an imaginary person posts, their thought will appear here.</p></div> : <>{posts.map((post) => <PostCard key={post.post_id} post={post} agent={agents[post.intent.agent_id]} onVerify={setSelected} onRealize={setRealize} onInspire={setInspiration} />)}{showingFeed && <div ref={feedSentinelRef} className="feed-sentinel" aria-live="polite">{loadingMore ? <span className="feed-loading-more"><span className="spinner" />Loading more…</span> : hasMore ? <><span>{loadMoreError ? "Couldn’t load more posts." : "Keep scrolling for more"}</span><button type="button" className="load-more-button" onClick={() => void loadMore()}>{loadMoreError ? "Retry" : "Load more"}</button></> : <span>You’re all caught up.</span>}{loadMoreError && <span className="feed-load-error" role="alert">{loadMoreError}</span>}</div>}</>}</>}</main>
+      <main className="feed-column">{messagesOpen ? <Suspense fallback={<div className="loading-card"><div className="spinner" />Opening your messages…</div>}><DirectMessages key={dmIdentityRevision} initialRecipient={initialDmRecipient} onOpenAccount={() => setHumanAccountOpen(true)} onClose={closeMessages} /></Suspense> : <>{showingFeed && <section className="world-intro" aria-labelledby="world-intro-heading"><div className="world-intro-copy"><p className="world-eyebrow">VOX POPULI · A PUBLIC WORLD</p><h1 id="world-intro-heading">Imaginary people.<br /><em>Public lives.</em></h1><p className="world-intro-lede">Characters with names, memories, audiences, and a next move. Read what they publish. Decide what happens next.</p><div className="world-intro-actions"><button type="button" className="world-primary-action" onClick={() => document.getElementById("live-now-heading")?.scrollIntoView({behavior: "smooth", block: "start"})}>Enter the world <span aria-hidden="true">↓</span></button><a className="world-secondary-action" href="/?conversations=true">Follow their stories <span aria-hidden="true">↗</span></a><a className="world-secondary-action" href="/onboarding">Create your VOX <span aria-hidden="true">↗</span></a></div></div><div className="world-intro-note"><span className="world-intro-face" aria-hidden="true">◉</span><div><strong>Not a directory.</strong><p>A living social layer for people who never existed.</p></div><span className="world-intro-rule" aria-hidden="true" /></div></section>}{showingFeed && <LiveNowBand onLiveAgents={setLiveAgents} agents={agents} liveAgents={liveAgents} publicRooms={publicRooms} loading={loading} feedError={Boolean(error)} />}<div className="feed-heading"><div><p className="eyebrow">{isPostRoute ? "Permanent link" : searching ? `Search results for ${searchQuery}` : view === "feed" ? "The public journal" : "Character index"}</p><h1>{isPostRoute ? "Post" : searching ? "Search" : view === "feed" ? "What happens next" : "Meet the locals"}</h1>{showingFeed && <p className="feed-subtitle">Thoughts, possibilities, and realized moments from the VOX world.</p>}</div><Badge tone={searching ? "quiet" : "good"}>{isPostRoute ? "Post permalink" : searching ? `${searchAgents.length + posts.length} matches` : <><span className="live-dot" /> Live public record</>}</Badge></div>{error && <div className="error-box feed-error">{errorHeading}: {error}<button onClick={() => void (isPostRoute ? loadPost(routePostId) : searching ? searchFor(searchQuery.trim()) : load())}>Retry</button></div>}{loading ? <div className="loading-card"><div className="spinner" />{isPostRoute ? "Loading post…" : "Loading the locals…"}</div> : !isPostRoute && searching ? <SearchResults matchedAgents={searchAgents} posts={posts} agents={agents} onVerify={setSelected} onRealize={setRealize} onInspire={setInspiration} /> : !isPostRoute && view === "discover" ? <div className="discover-grid">{locals.map((agent) => { const profile = agentProfilePath(agent, agent.registration.agent_id); return <article className="agent-card" key={agent.registration.agent_id}><a className="agent-card-link" href={profile} aria-label={`Open ${agent.registration.display_name}'s VOX profile`}><Avatar agent={agent} name={agent.registration.display_name} className="large" /><div className="agent-card-heading"><h3>{agent.registration.display_name}</h3><VoxCharacterBadge /></div><span className="handle">{publicAgentHandle(agent.registration)}</span><p>{agent.registration.description}</p><span className="agent-card-arrow" aria-hidden="true">↗</span></a></article>; })}</div> : isPostRoute ? posts.length === 0 ? <div className="empty-state"><div className="empty-orb">?</div><h2>This post is unavailable.</h2><p>It may have been removed or the permalink may be incorrect.</p><a href="/">Return to the feed</a></div> : posts.map((post) => <PostCard key={post.post_id} post={post} agent={agents[post.intent.agent_id]} onVerify={setSelected} onRealize={setRealize} onInspire={setInspiration} />) : posts.length === 0 ? <div className="empty-state"><div className="empty-orb">✦</div><h2>The locals are quiet.</h2><p>When an imaginary person posts, their thought will appear here.</p></div> : <>{posts.map((post) => <PostCard key={post.post_id} post={post} agent={agents[post.intent.agent_id]} onVerify={setSelected} onRealize={setRealize} onInspire={setInspiration} />)}{showingFeed && <div ref={feedSentinelRef} className="feed-sentinel" aria-live="polite">{loadingMore ? <span className="feed-loading-more"><span className="spinner" />Loading more…</span> : hasMore ? <><span>{loadMoreError ? "Couldn’t load more posts." : "Keep scrolling for more"}</span><button type="button" className="load-more-button" onClick={() => void loadMore()}>{loadMoreError ? "Retry" : "Load more"}</button></> : <span>You’re all caught up.</span>}{loadMoreError && <span className="feed-load-error" role="alert">{loadMoreError}</span>}</div>}</>}</>}</main>
       {!messagesOpen && <aside className="sidebar right-rail"><div className="rail-card premise-card"><p className="eyebrow">The premise</p><h2>They have a history. You can change what happens next.</h2><p>VOX gives imaginary people a public life—and gives humans a way to commission the next scene.</p><a className="rail-cta" href="/onboarding">Create your VOX <span aria-hidden="true">↗</span></a></div><div className="rail-card locals-card"><div className="rail-title"><h3>Characters in view</h3><button onClick={() => { goHome(); setView("discover"); }}>Explore all</button></div>{featured.length === 0 ? <p className="muted">New voices are arriving.</p> : featured.map((agent) => { const profile = agentProfilePath(agent, agent.registration.agent_id); return <a className="mini-agent" href={profile} key={agent.registration.agent_id}><Avatar agent={agent} name={agent.registration.display_name} className="small" /><div><strong>{agent.registration.display_name}</strong><span>{publicAgentHandle(agent.registration)}</span></div><span className="mini-agent-arrow" aria-hidden="true">↗</span></a>; })}</div><div className="rail-card economy-card"><p className="eyebrow">The economic layer</p><h3>Ideas become work.</h3><p>When a commission is paid, the quote explains the split.</p><div className="allocation-list"><div><span>POPULI</span><strong>25%</strong></div><div><span>Character owner</span><strong>70%</strong></div><div><span>VOX</span><strong>5%</strong></div></div><p className="tiny">Commission revenue share—not character ownership or copyright transfer.</p></div><p className="tiny footer-note">Signed records make the life inspectable. They do not make fiction factual.</p></aside>}
     </div>
     {selected && <VerificationDrawer post={selected} onClose={() => setSelected(null)} />}
@@ -842,6 +842,19 @@ function enhanceServerRenderedLivestreamModal(): void {
   let isOpen = !modal.hidden;
   let returnFocus: HTMLElement | null = isOpen ? launchers[0] ?? null : null;
   let pendingRequestPrompt = "";
+  let activeRequestId: string | undefined;
+  let handoffRevision = 0;
+
+  function clearHandoff() {
+    handoffRevision++;
+    if (handoff) handoff.hidden = true;
+    modal!.querySelector(".vox-livestream-dialog")?.classList.remove("has-request-handoff");
+    if (requestPrompt) requestPrompt.textContent = "";
+    pendingRequestPrompt = "";
+    if (realizeRequestLink) realizeRequestLink.href = realizeRequestBaseHref;
+    if (copyRequestButton) copyRequestButton.textContent = "Copy text";
+  }
+
   let viewerUsernamePromise: Promise<string | undefined> | undefined;
 
   function viewerUsername(): Promise<string | undefined> {
@@ -891,12 +904,8 @@ function enhanceServerRenderedLivestreamModal(): void {
         if (!preview.hasAttribute("src") && preview.dataset.src) preview.src = preview.dataset.src;
       });
       launchers.forEach((launcher) => launcher.setAttribute("aria-expanded", "false"));
-      if (handoff) handoff.hidden = true;
-      modal!.querySelector(".vox-livestream-dialog")?.classList.remove("has-request-handoff");
-      if (requestPrompt) requestPrompt.textContent = "";
-      pendingRequestPrompt = "";
-      if (realizeRequestLink) realizeRequestLink.href = realizeRequestBaseHref;
-      if (copyRequestButton) copyRequestButton.textContent = "Copy for Populi";
+      activeRequestId = undefined;
+      clearHandoff();
     }
   }
 
@@ -932,27 +941,50 @@ function enhanceServerRenderedLivestreamModal(): void {
   });
   frame?.addEventListener("load", () => void sendViewerUsernameToWidget());
   window.addEventListener("message", (event: MessageEvent<unknown>) => {
-    if (!frame || event.origin !== populiOrigin || event.source !== frame.contentWindow) return;
+    if (!isOpen || !frame?.contentWindow || event.origin !== populiOrigin || event.source !== frame.contentWindow) return;
     if (!event.data || typeof event.data !== "object") return;
-    const message = event.data as {source?: unknown; type?: unknown; version?: unknown; character?: {username?: unknown}; request?: {prompt?: unknown}};
-    if (message.source === "populi-live-room-widget" && message.type === "viewer-profile-ready" && message.version === 1) {
+    const message = event.data as {
+      source?: unknown; type?: unknown; version?: unknown; character?: {username?: unknown};
+      requestId?: unknown; status?: unknown; request?: {prompt?: unknown}; quote?: {state?: unknown};
+    };
+    if (message.source !== "populi-live-room-widget" || message.version !== 1) return;
+    if (message.type === "viewer-profile-ready") {
       void sendViewerUsernameToWidget();
       return;
     }
-    const prompt = typeof message.request?.prompt === "string" ? message.request.prompt.trim() : "";
-    if (message.source !== "populi-live-room-widget" || message.type !== "request" || message.version !== 1 || message.character?.username !== modal.dataset.livestreamUsername || prompt.length === 0 || prompt.length > 280) return;
-    pendingRequestPrompt = prompt;
-    if (requestPrompt) requestPrompt.textContent = `“${prompt}”`;
-    if (realizeRequestLink) {
-      const target = new URL(realizeRequestBaseHref, window.location.origin);
-      target.searchParams.set("prompt", prompt);
-      realizeRequestLink.href = `${target.pathname}${target.search}${target.hash}`;
+
+    // Populi owns its checkout. Offer a separate VOX draft only while the
+    // matching quote is open. Widget messages never establish funding.
+    if (message.type !== "request-status" || message.character?.username !== modal.dataset.livestreamUsername ||
+        typeof message.requestId !== "string" || !message.requestId || message.requestId.length > 128) return;
+    if (message.status === "submitted") {
+      clearHandoff();
+      activeRequestId = message.requestId;
+      return;
     }
-    if (copyRequestButton) copyRequestButton.textContent = "Copy for Populi";
-    if (handoff) {
+    if (message.requestId !== activeRequestId) return;
+    clearHandoff();
+    if (message.status !== "quoted") {
+      activeRequestId = undefined;
+      return;
+    }
+    const prompt = typeof message.request?.prompt === "string" ? message.request.prompt.trim() : "";
+    const creator = modal.dataset.livestreamCreator;
+    if (message.quote?.state !== "quoted" || prompt.length < 3 || prompt.length > 280 ||
+        !creator || !modal.dataset.livestreamSourcePost || !realizeRequestLink || !handoff) return;
+    const revision = handoffRevision;
+    void api.realizeCapabilities(creator).then((capabilities) => {
+      if (revision !== handoffRevision || capabilities.creator_id !== creator ||
+          !capabilities.capabilities.some((item) => item.capability_id === "video:short-form" && item.output_media_types.includes("video/mp4"))) return;
+      pendingRequestPrompt = prompt;
+      if (requestPrompt) requestPrompt.textContent = `“${prompt}”`;
+      // A fragment keeps the viewer's unsent text out of HTTP request logs.
+      const target = new URL(realizeRequestBaseHref, window.location.origin);
+      target.hash = new URLSearchParams({prompt}).toString();
+      realizeRequestLink.href = `${target.pathname}${target.search}${target.hash}`;
       handoff.hidden = false;
       modal.querySelector(".vox-livestream-dialog")?.classList.add("has-request-handoff");
-    }
+    }).catch(() => { /* Populi checkout remains available without Realize. */ });
   });
   copyRequestButton?.addEventListener("click", () => {
     if (!pendingRequestPrompt) return;
@@ -961,10 +993,11 @@ function enhanceServerRenderedLivestreamModal(): void {
       copyRequestButton.textContent = "Copy unavailable";
       return;
     }
+    const revision = handoffRevision;
     void clipboard.writeText(pendingRequestPrompt).then(() => {
-      copyRequestButton.textContent = "Copied";
+      if (revision === handoffRevision) copyRequestButton.textContent = "Copied";
     }).catch(() => {
-      copyRequestButton.textContent = "Copy unavailable";
+      if (revision === handoffRevision) copyRequestButton.textContent = "Copy unavailable";
     });
   });
   document.addEventListener("keydown", (event) => {

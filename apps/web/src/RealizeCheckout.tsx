@@ -235,7 +235,8 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
     const saved = loadSavedCheckout(post.post_id);
     return saved?.originPostId === post.post_id ? saved : undefined;
   }, [post.post_id]);
-  const initialPrompt = initialBrief?.prompt ?? (post.intent.content.video_brief ? videoBriefPrompt(post.intent.content.video_brief) : realizePromptFromSearch(window.location.search));
+  const handoffPrompt = realizePromptFromSearch(window.location.hash.slice(1)) ?? realizePromptFromSearch(window.location.search);
+  const initialPrompt = initialBrief?.prompt ?? handoffPrompt ?? (post.intent.content.video_brief ? videoBriefPrompt(post.intent.content.video_brief) : undefined);
   const initialDescription = savedCheckout?.commissionId && savedCheckout.description.trim() ? savedCheckout.description : initialPrompt ?? post.intent.content.text;
   const [identity, setIdentity] = useState<RealizeIdentity>();
   const [checkoutRecovery, setCheckoutRecovery] = useState<CheckoutRecovery>("unknown");
@@ -248,7 +249,7 @@ export function RealizeCheckout({post, posts, agents, initialBrief, onClose}: {p
   const [rights, setRights] = useState<RealizeRightsAgreement>();
   const [description, setDescription] = useState(initialDescription);
   const [style, setStyle] = useState<RealizeStyle>(savedCheckout?.style ?? "cinematic");
-  const [duration, setDuration] = useState(savedCheckout?.duration ?? initialBrief?.durationSeconds ?? post.intent.content.video_brief?.duration_seconds ?? 12);
+  const [duration, setDuration] = useState(savedCheckout?.duration ?? initialBrief?.durationSeconds ?? (handoffPrompt ? undefined : post.intent.content.video_brief?.duration_seconds) ?? 12);
   const [resolution, setResolution] = useState(savedCheckout?.resolution ?? "768P");
   const [quote, setQuote] = useState<RealizeQuote>();
   const [commissionId, setCommissionId] = useState<string>();

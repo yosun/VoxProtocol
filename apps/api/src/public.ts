@@ -493,26 +493,26 @@ function profileLivestream(agent: AgentRecord, canonicalPath: string, requested:
   };
   const streamPath = segment(username);
   const widgetUrl = `${POPULI_ORIGIN}/${streamPath}/widget`;
-  const previewUrl = `${POPULI_ORIGIN}/${streamPath}/embed`;
+  const previewUrl = `${POPULI_ORIGIN}/${streamPath}/embed?audience=preview`;
   const displayName = escapeHtml(agent.registration.display_name);
   const realizeHref = sourcePostId ? realizePath(sourcePostId) : "/";
   const realizeAction = sourcePostId ? `<a class="vox-livestream-realize-link" data-livestream-realize-request href="${escapeHtml(realizeHref)}">✦ Bring it to VOX Realize <span aria-hidden="true">↗</span></a>` : "";
   const entry = `<section class="profile-live-cta" aria-label="${displayName} live stream">
       <div class="profile-live-cta-preview" role="img" aria-label="${displayName} live stream preview">
-        <iframe data-livestream-preview data-src="${escapeHtml(previewUrl)}" src="${escapeHtml(previewUrl)}" title="${displayName} live stream preview" aria-hidden="true" tabindex="-1" loading="lazy" allow="autoplay; picture-in-picture" referrerpolicy="strict-origin-when-cross-origin"></iframe>
+        <iframe data-livestream-preview data-src="${escapeHtml(previewUrl)}"${requested ? "" : ` src="${escapeHtml(previewUrl)}"`} title="${displayName} live stream preview" aria-hidden="true" tabindex="-1" loading="lazy" allow="autoplay; picture-in-picture" referrerpolicy="strict-origin-when-cross-origin"></iframe>
       </div>
       <div class="profile-live-cta-copy"><span class="profile-live-cta-label">Live stream · POPULI</span><strong>${displayName} live room</strong><span class="profile-live-cta-description">Watch ${displayName} with the live chat.</span><a class="profile-live-cta-button" href="${escapeHtml(`${canonicalPath}?livestream=true`)}" data-livestream-open aria-haspopup="dialog" aria-controls="vox-livestream-modal" aria-expanded="${requested}">Open live room <span class="profile-live-cta-arrow" aria-hidden="true">↗</span></a></div>
     </section>`;
-  const frameSource = requested ? `src="${escapeHtml(widgetUrl)}"` : `data-src="${escapeHtml(widgetUrl)}"`;
-  const modal = `<div class="vox-livestream-modal" id="vox-livestream-modal" data-livestream-modal data-livestream-username="${escapeHtml(username)}" data-livestream-source-post="${escapeHtml(sourcePostId ?? "")}" role="dialog" aria-modal="true" aria-labelledby="vox-livestream-title"${requested ? "" : " hidden"}>
+  const frameSource = `data-src="${escapeHtml(widgetUrl)}"${requested ? ` src="${escapeHtml(widgetUrl)}"` : ""}`;
+  const modal = `<div class="vox-livestream-modal" id="vox-livestream-modal" data-livestream-modal data-livestream-creator="${escapeHtml(agent.registration.agent_id)}" data-livestream-username="${escapeHtml(username)}" data-livestream-source-post="${escapeHtml(sourcePostId ?? "")}" role="dialog" aria-modal="true" aria-labelledby="vox-livestream-title"${requested ? "" : " hidden"}>
     <section class="vox-livestream-dialog" tabindex="-1">
       <header class="vox-livestream-header">
         <div class="vox-livestream-heading"><p class="vox-livestream-eyebrow">POPULI LIVE ROOM</p><h2 id="vox-livestream-title">${escapeHtml(agent.registration.display_name)} · live stream + chat</h2></div>
         <div class="vox-livestream-actions"><a class="vox-livestream-close" href="${escapeHtml(canonicalPath)}" data-livestream-close aria-label="Close live room and read posts">×</a></div>
       </header>
       <div class="vox-livestream-request-handoff" data-livestream-request-handoff role="status" aria-live="polite" hidden>
-        <div class="vox-livestream-request-copy"><strong>Request received</strong><p>Bring this idea to VOX Realize for a quote-bound Solana USDC checkout, or continue this request on Populi.</p><span class="vox-livestream-request-prompt" data-livestream-request-prompt></span></div>
-        <div class="vox-livestream-request-actions">${realizeAction}<button class="vox-livestream-request-copy-button" type="button" data-livestream-copy-request>Copy for Populi</button></div>
+        <div class="vox-livestream-request-copy"><strong>Your request</strong><p>Continue below on Populi or get a separate USDC quote on VOX.</p><span class="vox-livestream-request-prompt" data-livestream-request-prompt></span></div>
+        <div class="vox-livestream-request-actions">${realizeAction}<button class="vox-livestream-request-copy-button" type="button" data-livestream-copy-request>Copy text</button></div>
       </div>
       <iframe class="vox-livestream-frame" data-livestream-frame ${frameSource} title="${escapeHtml(agent.registration.display_name)} live room on Populi" allow="autoplay; fullscreen; picture-in-picture"${requested ? ` loading="eager"` : ` loading="lazy"`} referrerpolicy="strict-origin-when-cross-origin"></iframe>
     </section>
